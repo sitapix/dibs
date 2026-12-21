@@ -16,9 +16,6 @@ set -euo pipefail
 REPO="sitapix/dibs"
 BINARY="dibs"
 
-# ============================================================================
-# COLORS (only if stdout is a terminal)
-# ============================================================================
 if [[ -t 1 ]]; then
     RED='\033[0;31m'
     GREEN='\033[0;32m'
@@ -34,9 +31,6 @@ die() { printf '%bError: %s%b\n' "$RED" "$1" "$NC" >&2; exit 1; }
 info() { printf '%b%s%b\n' "$CYAN" "$1" "$NC"; }
 success() { printf '  %b✓%b %s\n' "$GREEN" "$NC" "$1"; }
 
-# ============================================================================
-# DETECT PLATFORM
-# ============================================================================
 detect_platform() {
     local os arch
     os="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -57,25 +51,18 @@ detect_platform() {
     printf '%s-%s' "$os" "$arch"
 }
 
-# ============================================================================
-# MAIN
-# ============================================================================
 printf '%b%bdibs installer%b\n\n' "$CYAN" "$BOLD" "$NC"
 
-# Check for curl
 command -v curl &>/dev/null || die "curl is required but not installed."
 
-# Detect platform
 PLATFORM="$(detect_platform)"
 info "Detected platform: $PLATFORM"
 
-# Get latest release tag
 info "Fetching latest release..."
 LATEST=$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest" | grep -oE '[^/]+$')
 [[ -n "$LATEST" ]] || die "Could not determine latest release"
 success "Latest release: $LATEST"
 
-# Download binary
 DOWNLOAD_URL="https://github.com/$REPO/releases/download/$LATEST/$BINARY-$PLATFORM"
 TMP=$(mktemp) || die "Failed to create temp file"
 trap 'rm -f -- "$TMP"' EXIT
@@ -83,7 +70,6 @@ trap 'rm -f -- "$TMP"' EXIT
 info "Downloading $BINARY-$PLATFORM..."
 curl -fsSL "$DOWNLOAD_URL" -o "$TMP" || die "Download failed. Check https://github.com/$REPO/releases for available binaries."
 
-# Verify checksum
 CHECKSUMS_URL="https://github.com/$REPO/releases/download/$LATEST/checksums.txt"
 if CHECKSUMS=$(curl -fsSL "$CHECKSUMS_URL" 2>/dev/null); then
     EXPECTED=$(printf '%s' "$CHECKSUMS" | grep "$BINARY-$PLATFORM" | awk '{print $1}')
@@ -105,7 +91,6 @@ if CHECKSUMS=$(curl -fsSL "$CHECKSUMS_URL" 2>/dev/null); then
     fi
 fi
 
-# Install
 INSTALL_DIR="/usr/local/bin"
 if [[ ! -w "$INSTALL_DIR" ]]; then
     INSTALL_DIR="$HOME/.local/bin"
@@ -118,7 +103,6 @@ trap - EXIT
 
 success "Installed to $INSTALL_DIR/$BINARY"
 
-# Check PATH
 if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
     printf '\n%bAdd %s to your PATH:%b\n' "$YELLOW" "$INSTALL_DIR" "$NC"
     printf '  export PATH="%s:$PATH"\n\n' "$INSTALL_DIR"

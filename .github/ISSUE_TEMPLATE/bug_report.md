@@ -17,13 +17,9 @@ A clear description of the bug.
 What you expected to happen.
 
 ## Actual Behavior
-What actually happened.
+What actually happened, including any error message.
 
 ## Environment
 - OS: [e.g., macOS 14.0, Ubuntu 22.04]
 - dibs version: [output of `dibs --version`]
 - Go version (if built from source): [output of `go version`]
-
-## Additional Context
-- Error messages (if any)
-- Relevant configuration in `~/.config/dibs/config`
