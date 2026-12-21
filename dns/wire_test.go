@@ -1,12 +1,15 @@
 package dns
 
 import (
+	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestBuildQuery_Header(t *testing.T) {
-	q, err := buildQuery("example.com", qtypeA)
+	q, err := buildQuery("example.com")
 	if err != nil {
 		t.Fatalf("buildQuery: %v", err)
 	}
@@ -28,7 +31,7 @@ func TestBuildQuery_Header(t *testing.T) {
 }
 
 func TestBuildQuery_QuestionSection(t *testing.T) {
-	q, err := buildQuery("example.com", qtypeA)
+	q, err := buildQuery("example.com")
 	if err != nil {
 		t.Fatalf("buildQuery: %v", err)
 	}
@@ -65,7 +68,7 @@ func TestBuildQuery_QuestionSection(t *testing.T) {
 }
 
 func TestBuildQuery_SingleLabel(t *testing.T) {
-	q, err := buildQuery("localhost", qtypeA)
+	q, err := buildQuery("localhost")
 	if err != nil {
 		t.Fatalf("buildQuery: %v", err)
 	}
@@ -75,58 +78,74 @@ func TestBuildQuery_SingleLabel(t *testing.T) {
 	}
 }
 
-func TestExtractRcode_NXDOMAIN(t *testing.T) {
-	resp := []byte{
-		0x00, 0x00, // ID
-		0x81,       // QR=1, RD=1
-		0x83,       // RA=1, RCODE=3
-		0x00, 0x01, // QDCOUNT
-		0x00, 0x00, // ANCOUNT
-		0x00, 0x00, // NSCOUNT
-		0x00, 0x00, // ARCOUNT
+func TestParseResponse_NXDOMAINWithSOA(t *testing.T) {
+	resp, err := parseResponse(BuildTestResponse(dnsmessage.RCodeNameError, "com."))
+	if err != nil {
+		t.Fatalf("parseResponse: %v", err)
 	}
-	if rc := extractRcode(resp); rc != 3 {
-		t.Errorf("rcode = %d, want 3", rc)
+	if resp.rcode != dnsmessage.RCodeNameError || !resp.hasSOA || len(resp.answers) != 0 {
+		t.Errorf("got %+v, want NXDOMAIN with SOA and no answers", resp)
 	}
 }
 
-func TestExtractRcode_NOERROR(t *testing.T) {
-	resp := []byte{
-		0x00, 0x00,
-		0x81, 0x80, // RA=1, RCODE=0
-		0x00, 0x01,
-		0x00, 0x01,
-		0x00, 0x00,
-		0x00, 0x00,
+func TestParseResponse_NXDOMAINWithoutSOA(t *testing.T) {
+	resp, err := parseResponse(BuildTestResponse(dnsmessage.RCodeNameError, ""))
+	if err != nil {
+		t.Fatalf("parseResponse: %v", err)
 	}
-	if rc := extractRcode(resp); rc != 0 {
-		t.Errorf("rcode = %d, want 0", rc)
+	if resp.hasSOA {
+		t.Error("hasSOA = true for a reply with an empty authority section")
 	}
 }
 
-func TestExtractRcode_TooShort(t *testing.T) {
-	if rc := extractRcode([]byte{0x00, 0x00}); rc != -1 {
-		t.Errorf("rcode = %d, want -1 for short response", rc)
+func TestParseResponse_AnswersAreOrderIndependent(t *testing.T) {
+	a, b := [4]byte{192, 0, 2, 1}, [4]byte{192, 0, 2, 2}
+	first, err := parseResponse(BuildTestResponse(dnsmessage.RCodeSuccess, "", a, b))
+	if err != nil {
+		t.Fatalf("parseResponse: %v", err)
+	}
+	second, err := parseResponse(BuildTestResponse(dnsmessage.RCodeSuccess, "", b, a))
+	if err != nil {
+		t.Fatalf("parseResponse: %v", err)
+	}
+	if len(first.answers) != 2 || !slices.Equal(first.answers, second.answers) {
+		t.Errorf("answers differ by record order: %v vs %v", first.answers, second.answers)
+	}
+	other, _ := parseResponse(BuildTestResponse(dnsmessage.RCodeSuccess, "", a))
+	if slices.Equal(first.answers, other.answers) {
+		t.Error("different answer sets compared equal")
 	}
 }
 
-func TestExtractRcode_SERVFAIL(t *testing.T) {
-	resp := []byte{
-		0x00, 0x00,
-		0x81, 0x82, // RA=1, RCODE=2
-		0x00, 0x01,
-		0x00, 0x00,
-		0x00, 0x00,
-		0x00, 0x00,
+func TestParseResponse_Malformed(t *testing.T) {
+	query, err := buildQuery("example.com")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rc := extractRcode(resp); rc != 2 {
-		t.Errorf("rcode = %d, want 2", rc)
+	cases := map[string][]byte{
+		"too short":       {0x00, 0x00},
+		"not a response":  query,
+		"truncated reply": BuildTestResponse(dnsmessage.RCodeNameError, "com.")[:20],
+	}
+	for name, msg := range cases {
+		if _, err := parseResponse(msg); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestRcodeName(t *testing.T) {
+	if got := rcodeName(dnsmessage.RCodeServerFailure); got != "SERVFAIL" {
+		t.Errorf("rcodeName(2) = %q, want SERVFAIL", got)
+	}
+	if got := rcodeName(dnsmessage.RCode(9)); got != "RCODE 9" {
+		t.Errorf("rcodeName(9) = %q, want RCODE 9", got)
 	}
 }
 
 func TestBuildQuery_LabelTooLong(t *testing.T) {
 	long := strings.Repeat("a", MaxLabelLength+1) + ".com"
-	_, err := buildQuery(long, qtypeA)
+	_, err := buildQuery(long)
 	if err == nil {
 		t.Errorf("expected error for label exceeding %d bytes", MaxLabelLength)
 	}
@@ -134,7 +153,7 @@ func TestBuildQuery_LabelTooLong(t *testing.T) {
 
 func TestBuildQuery_LabelAtLimit(t *testing.T) {
 	labelAtMax := strings.Repeat("a", MaxLabelLength) + ".com"
-	_, err := buildQuery(labelAtMax, qtypeA)
+	_, err := buildQuery(labelAtMax)
 	if err != nil {
 		t.Errorf("%d-byte label should be valid, got: %v", MaxLabelLength, err)
 	}
@@ -159,7 +178,7 @@ func TestBuildQuery_PaddingAlignment(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			q, err := buildQuery(c.domain, qtypeA)
+			q, err := buildQuery(c.domain)
 			if err != nil {
 				t.Fatalf("buildQuery(%q): %v", c.domain, err)
 			}
@@ -177,7 +196,7 @@ func TestBuildQuery_PaddingAlignment(t *testing.T) {
 // ARCOUNT=1, NAME=root, TYPE=41 (OPT), CLASS=4096 (UDP payload size),
 // TTL=0 (no extended RCODE, version 0, Z flags clear).
 func TestBuildQuery_OPTRR(t *testing.T) {
-	q, err := buildQuery("example.com", qtypeA)
+	q, err := buildQuery("example.com")
 	if err != nil {
 		t.Fatalf("buildQuery: %v", err)
 	}
@@ -209,7 +228,7 @@ func TestBuildQuery_OPTRR(t *testing.T) {
 // option (RFC 7830) with option code 12 and data consisting entirely of
 // zero bytes, and that the whole thing fills the query to 128 bytes.
 func TestBuildQuery_PaddingOption(t *testing.T) {
-	q, err := buildQuery("example.com", qtypeA)
+	q, err := buildQuery("example.com")
 	if err != nil {
 		t.Fatalf("buildQuery: %v", err)
 	}

@@ -6,24 +6,40 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/sitapix/dibs/dns"
 )
 
-// wireResponse builds a minimal DNS wire-format response with the given RCODE.
-func wireResponse(rcode int) []byte {
-	return []byte{
-		0x00, 0x00, // ID
-		0x81,                    // QR=1, RD=1
-		0x80 | byte(rcode&0x0F), // RA=1, RCODE
-		0x00, 0x00,              // QDCOUNT
-		0x00, 0x00, // ANCOUNT
-		0x00, 0x00, // NSCOUNT
-		0x00, 0x00, // ARCOUNT
+// wireResponse builds a DNS wire-format response with the given RCODE and
+// answer A records. NXDOMAIN replies carry an SOA record in the authority
+// section, as genuine negative answers do.
+func wireResponse(rcode int, answers ...[4]byte) []byte {
+	soaZone := ""
+	if rcode == 3 {
+		soaZone = "example."
 	}
+	return dns.BuildTestResponse(dnsmessage.RCode(rcode), soaZone, answers...)
+}
+
+// queriedName extracts the question name (without the trailing dot) from a
+// DoH request body.
+func queriedName(r *http.Request) string {
+	body, _ := io.ReadAll(r.Body)
+	var p dnsmessage.Parser
+	if _, err := p.Start(body); err != nil {
+		return ""
+	}
+	q, err := p.Question()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(q.Name.String(), ".")
 }
 
 // wireHandler returns an http.Handler that accepts POST application/dns-message
@@ -177,6 +193,123 @@ func TestDoH_TruncatedResponse(t *testing.T) {
 	result := resolver.Lookup(context.Background(), "truncated.example")
 	if result.Status != dns.StatusError {
 		t.Errorf("expected StatusError for truncated response, got %v", result.Status)
+	}
+}
+
+// TestDoH_NXDOMAINWithoutSOA covers filtering resolvers, which answer
+// NXDOMAIN for blocklisted names that are in fact registered. Such replies
+// lack the SOA record of a genuine negative answer and must not be reported
+// as available.
+func TestDoH_NXDOMAINWithoutSOA(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(dns.BuildTestResponse(dnsmessage.RCodeNameError, ""))
+	}))
+	defer srv.Close()
+
+	result := newTestResolver(srv, 5*time.Second).Lookup(context.Background(), "blocked.example")
+	if result.Status != dns.StatusError {
+		t.Errorf("expected StatusError for NXDOMAIN without SOA, got %v", result.Status)
+	}
+	if !strings.Contains(result.Error, "filtering") {
+		t.Errorf("error %q should explain the resolver may be filtering", result.Error)
+	}
+}
+
+// wildcardTLDServer imitates a TLD with wildcard DNS: every name resolves
+// to the parking address except "registered.example", which has its own.
+func wildcardTLDServer(t *testing.T, queries *atomic.Int64) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		addr := [4]byte{203, 0, 113, 1} // parking address
+		if queriedName(r) == "registered.example" {
+			addr = [4]byte{198, 51, 100, 7}
+		}
+		_, _ = w.Write(wireResponse(0, addr))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// normalTLDServer imitates an ordinary TLD: "taken.example" resolves and
+// every other name gets a genuine NXDOMAIN.
+func normalTLDServer(t *testing.T, queries *atomic.Int64) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		if queriedName(r) == "taken.example" {
+			_, _ = w.Write(wireResponse(0, [4]byte{198, 51, 100, 7}))
+			return
+		}
+		_, _ = w.Write(wireResponse(3))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestDoH_WildcardTLD(t *testing.T) {
+	var queries atomic.Int64
+	resolver := newTestResolver(wildcardTLDServer(t, &queries), 5*time.Second)
+
+	cases := []struct {
+		domain string
+		want   dns.DomainStatus
+	}{
+		{"unregistered.example", dns.StatusAvailable},
+		{"registered.example", dns.StatusTaken},
+		{"another-free-one.example", dns.StatusAvailable},
+	}
+	for _, c := range cases {
+		if got := resolver.Lookup(context.Background(), c.domain); got.Status != c.want {
+			t.Errorf("%s: got %v, want %v (error: %s)", c.domain, got.Status, c.want, got.Error)
+		}
+	}
+	// Three lookups plus exactly one wildcard probe for the TLD.
+	if n := queries.Load(); n != 4 {
+		t.Errorf("server saw %d queries, want 4 (the TLD should be probed once)", n)
+	}
+}
+
+// TestDoH_NoProbeAfterNXDOMAIN verifies that a TLD which has already
+// answered NXDOMAIN is known not to wildcard, so no probe query is spent.
+func TestDoH_NoProbeAfterNXDOMAIN(t *testing.T) {
+	var queries atomic.Int64
+	resolver := newTestResolver(normalTLDServer(t, &queries), 5*time.Second)
+	if got := resolver.Lookup(context.Background(), "free.example"); got.Status != dns.StatusAvailable {
+		t.Fatalf("free.example: got %v, want available", got.Status)
+	}
+	if got := resolver.Lookup(context.Background(), "taken.example"); got.Status != dns.StatusTaken {
+		t.Fatalf("taken.example: got %v, want taken", got.Status)
+	}
+	if n := queries.Load(); n != 2 {
+		t.Errorf("server saw %d queries, want 2 (no wildcard probe needed)", n)
+	}
+}
+
+// TestDoH_ProbeOnTakenFirst verifies the ordinary case: a normal TLD whose
+// first answer is "taken" is probed once, the probe gets NXDOMAIN, and the
+// name stays taken.
+func TestDoH_ProbeOnTakenFirst(t *testing.T) {
+	var queries atomic.Int64
+	resolver := newTestResolver(normalTLDServer(t, &queries), 5*time.Second)
+	for range 3 {
+		if got := resolver.Lookup(context.Background(), "taken.example"); got.Status != dns.StatusTaken {
+			t.Fatalf("taken.example: got %v, want taken", got.Status)
+		}
+	}
+	if n := queries.Load(); n != 4 {
+		t.Errorf("server saw %d queries, want 4 (three lookups, one probe)", n)
+	}
+}
+
+func TestSystemResolver_UnregisteredAvailable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping system resolver test in short mode")
+	}
+	resolver := dns.NewSystemResolver(5 * time.Second)
+	result := resolver.Lookup(context.Background(), "dibs-test-zq7x4k2m9v8w3p5n.com")
+	if result.Status != dns.StatusAvailable {
+		t.Errorf("expected an unregistered name to be StatusAvailable, got %v (error: %s)", result.Status, result.Error)
 	}
 }
 

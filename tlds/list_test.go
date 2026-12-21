@@ -1,10 +1,7 @@
 package tlds_test
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/sitapix/dibs/tlds"
 )
@@ -344,106 +341,5 @@ func TestSort_UnknownModePreservesOrder(t *testing.T) {
 		if got[i] != w {
 			t.Errorf("Sort(unknown)[%d]: got %q, want %q (order should be preserved)", i, got[i], w)
 		}
-	}
-}
-
-// ---------------------------------------------------------------------------
-// WriteCache / ReadCache
-// ---------------------------------------------------------------------------
-
-func TestCache_WriteThenReadFresh(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "subdir", "tlds.cache")
-	data := "COM\nNET\nORG\n"
-
-	if err := tlds.WriteCache(path, data); err != nil {
-		t.Fatalf("WriteCache: %v", err)
-	}
-
-	content, fresh, err := tlds.ReadCache(path, time.Hour)
-	if err != nil {
-		t.Fatalf("ReadCache: %v", err)
-	}
-	if !fresh {
-		t.Error("ReadCache: expected fresh=true for newly written cache")
-	}
-	if content != data {
-		t.Errorf("ReadCache: got %q, want %q", content, data)
-	}
-}
-
-func TestCache_Expired_MaxAgeZero(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "tlds.cache")
-	data := "COM\nNET\n"
-
-	if err := tlds.WriteCache(path, data); err != nil {
-		t.Fatalf("WriteCache: %v", err)
-	}
-
-	// maxAge=0 means always expired
-	content, fresh, err := tlds.ReadCache(path, 0)
-	if err != nil {
-		t.Fatalf("ReadCache: %v", err)
-	}
-	if fresh {
-		t.Error("ReadCache: expected fresh=false when maxAge=0")
-	}
-	// Content should still be returned even when stale
-	if content != data {
-		t.Errorf("ReadCache: content mismatch: got %q, want %q", content, data)
-	}
-}
-
-func TestCache_MissingFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "nonexistent.cache")
-
-	content, fresh, err := tlds.ReadCache(path, time.Hour)
-	if err != nil {
-		t.Fatalf("ReadCache on missing file: expected no error, got %v", err)
-	}
-	if fresh {
-		t.Error("ReadCache on missing file: expected fresh=false")
-	}
-	if content != "" {
-		t.Errorf("ReadCache on missing file: expected empty content, got %q", content)
-	}
-}
-
-func TestCache_CreatesParentDirectories(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "a", "b", "c", "tlds.cache")
-
-	if err := tlds.WriteCache(path, "test"); err != nil {
-		t.Fatalf("WriteCache with nested dirs: %v", err)
-	}
-
-	if _, err := os.Stat(path); err != nil {
-		t.Errorf("file not created at %s: %v", path, err)
-	}
-}
-
-func TestCache_ExpiredByAge(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "tlds.cache")
-
-	if err := tlds.WriteCache(path, "data"); err != nil {
-		t.Fatalf("WriteCache: %v", err)
-	}
-
-	// Back-date the file modification time by 2 hours.
-	pastTime := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(path, pastTime, pastTime); err != nil {
-		t.Fatalf("Chtimes: %v", err)
-	}
-
-	// maxAge=3600 (1 hour) — file is 2 hours old, should be stale.
-	_, fresh, err := tlds.ReadCache(path, time.Hour)
-	if err != nil {
-		t.Fatalf("ReadCache: %v", err)
-	}
-	if fresh {
-		t.Error("ReadCache: expected fresh=false for file older than maxAge")
 	}
 }

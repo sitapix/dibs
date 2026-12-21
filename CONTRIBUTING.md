@@ -167,13 +167,17 @@ the tape and the resulting GIF.
 ```text
 dibs/
 ├── main.go            # CLI entry point and orchestration
-├── fetch.go           # TLD list and RDAP bootstrap fetching/caching
+├── flags.go           # Flag definitions and argument handling
+├── domains.go         # Domain input collection and validation
+├── fetch.go           # TLD list and RDAP bootstrap fetching
+├── paths.go           # Config and cache file locations (XDG)
 ├── pool.go            # Generic concurrent worker pool (fanOut)
+├── cache/             # On-disk cache for downloaded IANA data
 ├── config/            # Configuration loading and validation
 ├── dns/               # DoH and system DNS resolvers
 ├── output/            # Terminal, JSON, CSV renderers
 ├── rdap/              # RDAP verification client
-├── tlds/              # TLD list parsing, caching, filtering
+├── tlds/              # TLD list parsing, filtering, public suffixes
 ├── demo/              # vhs tape and rendered GIF for the README
 ├── Formula/           # Homebrew formula
 ├── .github/workflows/ # CI and release automation

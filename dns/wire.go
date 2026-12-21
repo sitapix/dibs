@@ -1,8 +1,12 @@
 package dns
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // DNS protocol constants (RFC 1035 §4.1.1, RFC 6891, RFC 7830, RFC 8467).
@@ -12,9 +16,7 @@ const (
 	// packages can share this single source of truth.
 	MaxLabelLength = 63
 
-	qtypeA        uint16 = 1 // A record
-	rcodeNOERROR  int    = 0
-	rcodeNXDOMAIN int    = 3
+	qtypeA = 1 // A record
 
 	// EDNS(0) OPT pseudo-RR + PADDING option (RFC 6891, RFC 7830, RFC 8467).
 	ednsUDPPayloadSize  = 4096 // requester's UDP payload size, signaled in OPT CLASS
@@ -24,7 +26,7 @@ const (
 	paddingOptHeaderLen = 4    // option code(2) + option length(2)
 )
 
-// buildQuery constructs a DNS wire-format query (RFC 1035 §4.1) with an
+// buildQuery constructs a DNS wire-format A query (RFC 1035 §4.1) with an
 // EDNS(0) OPT pseudo-RR containing a PADDING option (RFC 6891, RFC 7830).
 // The total wire length is padded to the nearest 128-byte multiple per
 // RFC 8467 so passive TLS observers can't distinguish short-name queries
@@ -32,7 +34,7 @@ const (
 //
 // ID is set to 0 per RFC 8484 §4.1. RD (recursion desired) is set.
 // Returns an error if any label exceeds the 63-byte DNS limit (RFC 1035 §2.3.4).
-func buildQuery(domain string, qtype uint16) ([]byte, error) {
+func buildQuery(domain string) ([]byte, error) {
 	buf := []byte{
 		0x00, 0x00, // ID (0 for DoH)
 		0x01, 0x00, // Flags: RD=1
@@ -48,9 +50,9 @@ func buildQuery(domain string, qtype uint16) ([]byte, error) {
 		buf = append(buf, byte(len(label)))
 		buf = append(buf, label...)
 	}
-	buf = append(buf, 0x00)                             // root label
-	buf = append(buf, byte(qtype>>8), byte(qtype&0xFF)) // QTYPE
-	buf = append(buf, 0x00, 0x01)                       // QCLASS: IN
+	buf = append(buf, 0x00)         // root label
+	buf = append(buf, 0x00, qtypeA) // QTYPE
+	buf = append(buf, 0x00, 0x01)   // QCLASS: IN
 
 	// Compute padding so that (header + question + OPT + padding) lands on
 	// a 128-byte boundary. Padding data length is (target - current) where
@@ -77,11 +79,72 @@ func buildQuery(domain string, qtype uint16) ([]byte, error) {
 	return buf, nil
 }
 
-// extractRcode reads the RCODE from a DNS wire-format response header.
-// Returns -1 if the response is shorter than the 12-byte header.
-func extractRcode(resp []byte) int {
-	if len(resp) < 12 {
-		return -1
+// response is the part of a DNS reply that matters for an availability check.
+type response struct {
+	rcode dnsmessage.RCode
+	// hasSOA reports whether the authority section carries an SOA record.
+	// A genuine negative answer always does (RFC 2308 §2.1); an NXDOMAIN
+	// made up by a filtering resolver typically does not.
+	hasSOA bool
+	// answers holds the answer records in a canonical, sorted form so two
+	// replies can be compared with slices.Equal.
+	answers []string
+}
+
+// parseResponse decodes a DNS wire-format reply.
+func parseResponse(msg []byte) (response, error) {
+	malformed := func(err error) (response, error) {
+		return response{}, fmt.Errorf("malformed DNS response: %w", err)
 	}
-	return int(resp[3] & 0x0F)
+
+	var p dnsmessage.Parser
+	header, err := p.Start(msg)
+	if err != nil {
+		return malformed(err)
+	}
+	if !header.Response {
+		return malformed(errors.New("QR bit not set"))
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return malformed(err)
+	}
+
+	res := response{rcode: header.RCode}
+	answers, err := p.AllAnswers()
+	if err != nil {
+		return malformed(err)
+	}
+	for _, a := range answers {
+		res.answers = append(res.answers, a.Header.Type.String()+" "+a.Body.GoString())
+	}
+	slices.Sort(res.answers)
+
+	authorities, err := p.AllAuthorities()
+	if err != nil {
+		return malformed(err)
+	}
+	res.hasSOA = slices.ContainsFunc(authorities, func(r dnsmessage.Resource) bool {
+		return r.Header.Type == dnsmessage.TypeSOA
+	})
+	return res, nil
+}
+
+// rcodeName returns the conventional mnemonic for a DNS response code.
+func rcodeName(rcode dnsmessage.RCode) string {
+	switch rcode {
+	case dnsmessage.RCodeSuccess:
+		return "NOERROR"
+	case dnsmessage.RCodeFormatError:
+		return "FORMERR"
+	case dnsmessage.RCodeServerFailure:
+		return "SERVFAIL"
+	case dnsmessage.RCodeNameError:
+		return "NXDOMAIN"
+	case dnsmessage.RCodeNotImplemented:
+		return "NOTIMP"
+	case dnsmessage.RCodeRefused:
+		return "REFUSED"
+	default:
+		return fmt.Sprintf("RCODE %d", rcode)
+	}
 }

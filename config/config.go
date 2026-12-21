@@ -67,6 +67,12 @@ func ParseFile(path string) (Config, error) {
 	defer f.Close()
 
 	var cfg Config
+	intKeys := map[string]*int{
+		"parallel": &cfg.Parallel,
+		"timeout":  &cfg.Timeout,
+		"retries":  &cfg.Retries,
+	}
+
 	scanner := bufio.NewScanner(f)
 	lineNum := 0
 	for scanner.Scan() {
@@ -85,25 +91,18 @@ func ParseFile(path string) (Config, error) {
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
 
-		switch key {
-		case "parallel", "timeout", "retries":
+		if dst, ok := intKeys[key]; ok {
 			n, err := strconv.Atoi(value)
 			if err != nil {
 				return Config{}, fmt.Errorf("config: line %d: %s must be an integer: %w", lineNum, key, err)
 			}
-			switch key {
-			case "parallel":
-				cfg.Parallel = n
-			case "timeout":
-				cfg.Timeout = n
-			case "retries":
-				cfg.Retries = n
-			}
-		case "provider":
-			cfg.Provider = value
-		default:
+			*dst = n
+			continue
+		}
+		if key != "provider" {
 			return Config{}, fmt.Errorf("config: line %d: unknown key %q", lineNum, key)
 		}
+		cfg.Provider = value
 	}
 
 	if err := scanner.Err(); err != nil {

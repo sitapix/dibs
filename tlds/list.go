@@ -1,17 +1,12 @@
-// Package tlds provides utilities for fetching, caching, parsing, and
-// filtering IANA TLD lists.
+// Package tlds provides utilities for parsing, filtering, and sorting IANA
+// TLD lists, plus Public Suffix List lookups.
 package tlds
 
 import (
 	"bufio"
 	"cmp"
-	"errors"
-	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 )
 
 // top25 is a hardcoded list of 25 popular TLDs ordered by general popularity.
@@ -104,40 +99,4 @@ func Sort(tlds []string, mode string) []string {
 	}
 	// Any other mode: return the copy with original order preserved.
 	return result
-}
-
-// WriteCache writes data to the file at path, creating any missing parent
-// directories as needed.
-func WriteCache(path, data string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(data), 0o644)
-}
-
-// ReadCache reads a cache file at path and reports whether it is fresh.
-// maxAge is the maximum acceptable file age; 0 means always stale.
-// If the file does not exist, ("", false, nil) is returned.
-func ReadCache(path string, maxAge time.Duration) (content string, fresh bool, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false, nil
-		}
-		return "", false, err
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return "", false, err
-	}
-
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return "", false, err
-	}
-
-	isFresh := maxAge > 0 && time.Since(info.ModTime()) < maxAge
-	return string(data), isFresh, nil
 }

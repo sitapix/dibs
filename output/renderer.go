@@ -13,12 +13,39 @@ type Renderer interface {
 	// Render is called once per lookup result. Must be safe for concurrent use.
 	Render(result dns.Result)
 	// BeginVerification signals that RDAP verification is about to run on
-	// `count` available domains. The terminal renderer uses this to clear
+	// `count` domains. The terminal renderer uses this to clear
 	// the in-place progress bar before the "Verifying..." banner prints,
 	// so the two don't collide on the same line. No-op for buffered formats.
 	BeginVerification(count int)
 	// ApplyVerification applies RDAP verification corrections and stores stats.
-	ApplyVerification(corrections []dns.Result, stats VerifyStats)
+	ApplyVerification(corrections []Correction, stats VerifyStats)
 	// Finish is called after all results. partial is true when the run was interrupted.
 	Finish(partial bool)
+}
+
+// VerifyStats holds RDAP verification statistics.
+type VerifyStats struct {
+	Checked    int // domains sent to RDAP
+	Verified   int // RDAP gave a definitive answer (registered or not found)
+	Unverified int // no RDAP server for the TLD, or the lookup failed
+}
+
+// Correction is a previously rendered domain whose status the registry
+// overrode via RDAP: an "available" domain that is in fact taken, or an
+// errored domain now known to be taken or available.
+type Correction struct {
+	Domain   string
+	TLD      string
+	Previous dns.DomainStatus // what DNS reported
+	Status   dns.DomainStatus // what the registry says
+}
+
+// correctedStatuses maps each corrected domain name to the status RDAP
+// established for it.
+func correctedStatuses(corrections []Correction) map[string]dns.DomainStatus {
+	statuses := make(map[string]dns.DomainStatus, len(corrections))
+	for _, c := range corrections {
+		statuses[c.Domain] = c.Status
+	}
+	return statuses
 }

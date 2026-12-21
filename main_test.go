@@ -10,6 +10,7 @@ import (
 
 	"github.com/sitapix/dibs/dns"
 	"github.com/sitapix/dibs/output"
+	"github.com/sitapix/dibs/rdap"
 )
 
 // cancelOnFirstLookup is a dns.Resolver test double that cancels the supplied
@@ -76,7 +77,7 @@ func TestReorderArgs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := reorderArgs(tt.in)
+			got := reorderArgs(newCLIFlags(io.Discard).fs, tt.in)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("reorderArgs(%v) = %v, want %v", tt.in, got, tt.want)
 			}
@@ -85,7 +86,7 @@ func TestReorderArgs(t *testing.T) {
 }
 
 func TestReorderArgsDoubleDash(t *testing.T) {
-	got := reorderArgs([]string{"--json", "--", "-weird"})
+	got := reorderArgs(newCLIFlags(io.Discard).fs, []string{"--json", "--", "-weird"})
 	want := []string{"--json", "--", "-weird"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("reorderArgs(--json -- -weird) = %v, want %v", got, want)
@@ -281,6 +282,26 @@ func TestSingleDomainConflictsReportsAll(t *testing.T) {
 	for _, want := range []string{"--all", "--limit", "--sort"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error message should mention %q, got: %s", want, msg)
+		}
+	}
+}
+
+func TestRegistryStatus(t *testing.T) {
+	tests := []struct {
+		verdict      rdap.Status
+		wantStatus   dns.DomainStatus
+		wantVerified bool
+	}{
+		{rdap.Registered, dns.StatusTaken, true},
+		{rdap.NotFound, dns.StatusAvailable, true},
+		{rdap.Unavailable, 0, false},
+		{rdap.Error, 0, false},
+	}
+	for _, tt := range tests {
+		status, verified := registryStatus(tt.verdict)
+		if status != tt.wantStatus || verified != tt.wantVerified {
+			t.Errorf("registryStatus(%v) = (%v, %v), want (%v, %v)",
+				tt.verdict, status, verified, tt.wantStatus, tt.wantVerified)
 		}
 	}
 }
