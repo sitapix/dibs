@@ -1,6 +1,7 @@
 package output
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"os"
@@ -21,13 +22,6 @@ const (
 	barFilled  = '━'
 	barEmpty   = '─'
 )
-
-// VerifyStats holds RDAP verification statistics.
-type VerifyStats struct {
-	Checked    int // domains sent to RDAP
-	Verified   int // confirmed available or corrected
-	Unverified int // no RDAP server for TLD
-}
 
 // TerminalRenderer renders results to a terminal with optional ANSI colors and
 // an in-place progress bar when writing to a real TTY.
@@ -66,8 +60,8 @@ func IsWriterTTY(w io.Writer) bool {
 	return (info.Mode() & os.ModeCharDevice) != 0
 }
 
-// Start records the query and total and, on a TTY, draws the initial progress bar.
-func (r *TerminalRenderer) Start(query string, total int) {
+// Start records the total and, on a TTY, draws the initial progress bar.
+func (r *TerminalRenderer) Start(_ string, total int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.total = total
@@ -95,14 +89,22 @@ func (r *TerminalRenderer) Render(result dns.Result) {
 		return
 	}
 
-	line := r.formatResult(result)
-
 	if r.isTTY {
-		// Clear the current progress bar line, print result, redraw bar.
-		fmt.Fprint(r.w, clearLine+line+"\n"+r.progressBar())
+		// Replace the progress bar with the result, then redraw the bar
+		// below it. One write keeps the bar from flickering.
+		fmt.Fprint(r.w, clearLine+r.formatResult(result)+"\n"+r.progressBar())
 	} else {
-		fmt.Fprintln(r.w, line)
+		fmt.Fprintln(r.w, r.formatResult(result))
 	}
+}
+
+// printLine writes one full line, first clearing the in-place progress bar
+// when writing to a TTY.
+func (r *TerminalRenderer) printLine(line string) {
+	if r.isTTY {
+		line = clearLine + line
+	}
+	fmt.Fprintln(r.w, line)
 }
 
 // Finish clears the progress bar and prints the summary.
@@ -141,71 +143,58 @@ func (r *TerminalRenderer) Finish(partial bool) {
 func (r *TerminalRenderer) BeginVerification(count int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.isTTY {
-		fmt.Fprint(r.w, clearLine)
-	}
-	fmt.Fprintf(r.w, "Verifying %d available domains via RDAP...\n", count)
+	r.printLine(fmt.Sprintf("Verifying %d domains via RDAP...", count))
 }
 
 // ApplyVerification prints RDAP corrections and stores stats for Finish.
-func (r *TerminalRenderer) ApplyVerification(corrections []dns.Result, stats VerifyStats) {
+func (r *TerminalRenderer) ApplyVerification(corrections []Correction, stats VerifyStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.verifyStats = &stats
 
 	for _, c := range corrections {
-		r.available--
-		line := r.formatCorrectedResult(c)
-		if r.isTTY {
-			fmt.Fprint(r.w, clearLine+line+"\n")
-		} else {
-			fmt.Fprintln(r.w, line)
+		switch {
+		case c.Status == dns.StatusAvailable:
+			// A DNS error that the registry resolved in the user's favor.
+			r.available++
+			r.printLine(r.formatLine(colorGreen, "✓", c.Domain, "available (confirmed via RDAP)"))
+		case c.Previous == dns.StatusError:
+			r.printLine(r.formatLine(colorDim, "✗", c.Domain, "taken (confirmed via RDAP)"))
+		default:
+			// DNS said available, the registry says otherwise.
+			r.available--
+			r.printLine(r.formatLine(colorDim, "✗", c.Domain, "taken (registered, no DNS)"))
 		}
 	}
-}
-
-func (r *TerminalRenderer) formatCorrectedResult(result dns.Result) string {
-	colorOn, colorOff := colorDim, colorReset
-	if r.noColor {
-		colorOn, colorOff = "", ""
-	}
-	return fmt.Sprintf("%s✗  %-30s  taken (registered, no DNS)%s", colorOn, result.Domain, colorOff)
 }
 
 // formatResult returns a single formatted result line, with ANSI colors if enabled.
 func (r *TerminalRenderer) formatResult(result dns.Result) string {
-	var symbol, label, colorOn string
 	switch result.Status {
 	case dns.StatusAvailable:
-		symbol, label, colorOn = "✓", "available", colorGreen
+		return r.formatLine(colorGreen, "✓", result.Domain, "available")
 	case dns.StatusTaken:
-		symbol, label, colorOn = "✗", "taken", colorDim
+		return r.formatLine(colorDim, "✗", result.Domain, "taken")
 	default:
-		errStr := result.Error
-		if errStr == "" {
-			errStr = "unknown error"
-		}
-		symbol, label, colorOn = "?", "error: "+errStr, colorDim
+		return r.formatLine(colorDim, "?", result.Domain, "error: "+cmp.Or(result.Error, "unknown error"))
 	}
+}
 
-	colorOff := colorReset
+// formatLine lays out one result row, wrapped in color unless colors are disabled.
+func (r *TerminalRenderer) formatLine(color, symbol, domain, label string) string {
+	line := fmt.Sprintf("%s  %-30s  %s", symbol, domain, label)
 	if r.noColor {
-		colorOn, colorOff = "", ""
+		return line
 	}
-
-	return fmt.Sprintf("%s%s  %-30s  %s%s", colorOn, symbol, result.Domain, label, colorOff)
+	return color + line + colorReset
 }
 
 // progressBar returns the progress bar string for the current state.
 func (r *TerminalRenderer) progressBar() string {
-	pct := 0
+	pct, filled := 0, 0
 	if r.total > 0 {
 		pct = r.checked * 100 / r.total
-	}
-
-	filled := 0
-	if r.total > 0 {
 		filled = min(barWidth*r.checked/r.total, barWidth)
 	}
 

@@ -6,126 +6,91 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/sitapix/dibs/cache"
 	"github.com/sitapix/dibs/rdap"
 	"github.com/sitapix/dibs/tlds"
 )
 
 const (
 	ianaTLDURL       = "https://data.iana.org/TLD/tlds-alpha-by-domain.txt"
-	cacheMaxAge      = 24 * time.Hour
 	rdapBootstrapURL = "https://data.iana.org/rdap/dns.json"
+	cacheMaxAge      = 24 * time.Hour
+	// maxDownloadSize caps how much of a response is read. Both IANA files
+	// are well under 100 KB; the cap only guards against a runaway response.
+	maxDownloadSize = 8 << 20
 )
 
-// fetchAllTLDs fetches the full IANA TLD list, using caching.
+// ianaClient downloads the IANA data files.
+var ianaClient = &http.Client{Timeout: 10 * time.Second}
+
+// fetchAllTLDs returns the full IANA TLD list, falling back to the Top 25
+// when neither the network nor a cached copy can supply it.
 func fetchAllTLDs(forceRefresh bool, stderr io.Writer) []string {
-	cachePath := cacheFilePath()
-
-	// Try cache first (unless forcing refresh).
-	if !forceRefresh {
-		content, fresh, err := tlds.ReadCache(cachePath, cacheMaxAge)
-		if err == nil && fresh && content != "" {
-			list := tlds.Parse(content)
-			if len(list) > 0 {
-				return list
-			}
-		}
+	list, ok := loadIANAData("TLD list", ianaTLDURL, cacheFilePath(), forceRefresh, stderr,
+		func(data []byte) ([]string, bool) {
+			list := tlds.Parse(string(data))
+			return list, len(list) > 0
+		})
+	if !ok {
+		fmt.Fprintf(stderr, "Falling back to Top 25 TLDs\n")
+		return tlds.Top25()
 	}
-
-	// Fetch from IANA.
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(ianaTLDURL)
-	if err != nil {
-		fmt.Fprintf(stderr, "Warning: could not fetch TLD list: %v\n", err)
-		return fallbackTLDs(cachePath, stderr)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Fprintf(stderr, "Warning: could not read TLD list response: %v\n", err)
-		return fallbackTLDs(cachePath, stderr)
-	}
-
-	raw := string(body)
-	list := tlds.Parse(raw)
-	if len(list) == 0 {
-		fmt.Fprintf(stderr, "Warning: fetched TLD list is empty\n")
-		return fallbackTLDs(cachePath, stderr)
-	}
-
-	// Write to cache (ignore error).
-	if err := tlds.WriteCache(cachePath, raw); err != nil {
-		fmt.Fprintf(stderr, "Warning: could not write TLD cache: %v\n", err)
-	}
-
 	return list
 }
 
-// fallbackTLDs tries the stale cache, then falls back to Top25.
-func fallbackTLDs(cachePath string, stderr io.Writer) []string {
-	content, _, err := tlds.ReadCache(cachePath, 0)
-	if err == nil && content != "" {
-		list := tlds.Parse(content)
-		if len(list) > 0 {
-			fmt.Fprintf(stderr, "Using cached TLD list\n")
-			return list
-		}
-	}
-	fmt.Fprintf(stderr, "Falling back to Top 25 TLDs\n")
-	return tlds.Top25()
+// fetchRDAPBootstrap returns the IANA RDAP bootstrap registry, or nil when
+// neither the network nor a cached copy can supply it.
+func fetchRDAPBootstrap(forceRefresh bool, stderr io.Writer) rdap.Bootstrap {
+	bootstrap, _ := loadIANAData("RDAP bootstrap", rdapBootstrapURL, rdapCacheFilePath(), forceRefresh, stderr,
+		func(data []byte) (rdap.Bootstrap, bool) {
+			bs, err := rdap.ParseBootstrap(data)
+			return bs, err == nil && len(bs) > 0
+		})
+	return bootstrap
 }
 
-func fetchRDAPBootstrap(forceRefresh bool, stderr io.Writer) rdap.Bootstrap {
-	cachePath := rdapCacheFilePath()
-
-	if !forceRefresh {
-		data, fresh, err := rdap.ReadBootstrapCache(cachePath, cacheMaxAge)
-		if err == nil && fresh && len(data) > 0 {
-			bs, err := rdap.ParseBootstrap(data)
-			if err == nil && len(bs) > 0 {
-				return bs
-			}
-		}
+// loadIANAData loads a file published by IANA, trying in order: the cached
+// copy if it is still fresh, a download from url, and finally the cached
+// copy even though it is stale. parse reports whether data is usable; a
+// download that fails to parse is never written to the cache. what names
+// the file in warnings. ok is false when every source failed.
+func loadIANAData[T any](what, url, cachePath string, forceRefresh bool, stderr io.Writer, parse func([]byte) (T, bool)) (T, bool) {
+	// A missing or unreadable cache yields no data, which parse rejects.
+	cached, fresh, _ := cache.Read(cachePath, cacheMaxAge)
+	cachedValue, cachedOK := parse(cached)
+	if cachedOK && fresh && !forceRefresh {
+		return cachedValue, true
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(rdapBootstrapURL)
+	if body, err := download(url); err != nil {
+		fmt.Fprintf(stderr, "Warning: could not fetch %s: %v\n", what, err)
+	} else if value, ok := parse(body); !ok {
+		fmt.Fprintf(stderr, "Warning: fetched %s is empty or invalid\n", what)
+	} else {
+		// A cache write failure is worth a warning but doesn't affect this run.
+		if err := cache.Write(cachePath, body); err != nil {
+			fmt.Fprintf(stderr, "Warning: could not cache %s: %v\n", what, err)
+		}
+		return value, true
+	}
+
+	if cachedOK {
+		fmt.Fprintf(stderr, "Using cached %s\n", what)
+	}
+	return cachedValue, cachedOK
+}
+
+// download GETs url and returns the body of a 200 response. Any other
+// status is an error, so an error page is never mistaken for data.
+func download(url string) ([]byte, error) {
+	resp, err := ianaClient.Get(url)
 	if err != nil {
-		fmt.Fprintf(stderr, "Warning: could not fetch RDAP bootstrap: %v\n", err)
-		return fallbackRDAPBootstrap(cachePath)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Fprintf(stderr, "Warning: could not read RDAP bootstrap: %v\n", err)
-		return fallbackRDAPBootstrap(cachePath)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
-
-	bs, err := rdap.ParseBootstrap(body)
-	if err != nil || len(bs) == 0 {
-		fmt.Fprintf(stderr, "Warning: invalid RDAP bootstrap data\n")
-		return fallbackRDAPBootstrap(cachePath)
-	}
-
-	if err := rdap.WriteBootstrapCache(cachePath, body); err != nil {
-		fmt.Fprintf(stderr, "Warning: could not cache RDAP bootstrap: %v\n", err)
-	}
-
-	return bs
-}
-
-func fallbackRDAPBootstrap(cachePath string) rdap.Bootstrap {
-	data, _, err := rdap.ReadBootstrapCache(cachePath, 0)
-	if err == nil && len(data) > 0 {
-		bs, err := rdap.ParseBootstrap(data)
-		if err == nil {
-			return bs
-		}
-	}
-	return nil
-}
-
-func rdapCacheFilePath() string {
-	return xdgPath("XDG_CACHE_HOME", ".cache", "rdap-bootstrap.json")
+	return io.ReadAll(io.LimitReader(resp.Body, maxDownloadSize))
 }

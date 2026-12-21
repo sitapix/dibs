@@ -81,7 +81,7 @@ func TestCSVApplyVerificationNoDuplicates(t *testing.T) {
 	r.Render(dns.Result{Domain: "test.com", TLD: "com", Status: dns.StatusAvailable})
 	r.Render(dns.Result{Domain: "test.org", TLD: "org", Status: dns.StatusTaken})
 	r.ApplyVerification(
-		[]dns.Result{{Domain: "test.com", TLD: "com", Status: dns.StatusTaken}},
+		[]Correction{{Domain: "test.com", TLD: "com", Status: dns.StatusTaken}},
 		VerifyStats{Checked: 1, Verified: 1},
 	)
 	r.Finish(false)
@@ -103,5 +103,23 @@ func TestCSVApplyVerificationNoDuplicates(t *testing.T) {
 	}
 	if comCount != 1 {
 		t.Errorf("test.com should appear exactly once, appeared %d times", comCount)
+	}
+}
+
+func TestCSVApplyVerificationResolvesErrors(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewCSVRenderer(&buf, io.Discard)
+	r.Render(dns.Result{Domain: "a.com", TLD: "com", Status: dns.StatusError, Error: "boom"})
+	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusError, Error: "boom"})
+	r.ApplyVerification([]Correction{
+		{Domain: "a.com", TLD: "com", Previous: dns.StatusError, Status: dns.StatusAvailable},
+	}, VerifyStats{Checked: 2, Verified: 1, Unverified: 1})
+	r.Finish(false)
+
+	out := buf.String()
+	for _, want := range []string{"a.com,com,available", "b.org,org,error"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
 	}
 }

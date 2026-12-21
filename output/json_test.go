@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/sitapix/dibs/dns"
@@ -136,7 +137,7 @@ func TestJSONRenderer_ApplyVerification(t *testing.T) {
 	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusAvailable})
 	r.Render(dns.Result{Domain: "c.net", TLD: "net", Status: dns.StatusTaken})
 
-	corrections := []dns.Result{{Domain: "a.com", TLD: "com", Status: dns.StatusTaken}}
+	corrections := []Correction{{Domain: "a.com", TLD: "com", Status: dns.StatusTaken}}
 	stats := VerifyStats{Checked: 2, Verified: 1, Unverified: 1}
 	r.ApplyVerification(corrections, stats)
 	r.Finish(false)
@@ -154,5 +155,51 @@ func TestJSONRenderer_ApplyVerification(t *testing.T) {
 	verify := doc["verify"].(map[string]any)
 	if int(verify["corrected"].(float64)) != 1 {
 		t.Error("expected corrected=1 in verify")
+	}
+}
+
+func TestJSONRenderer_ApplyVerificationResolvesErrors(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewJSONRenderer(&buf, io.Discard)
+	r.Start("test", 3)
+	r.Render(dns.Result{Domain: "a.com", TLD: "com", Status: dns.StatusError, Error: "boom"})
+	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusError, Error: "boom"})
+	r.Render(dns.Result{Domain: "c.net", TLD: "net", Status: dns.StatusError, Error: "boom"})
+
+	r.ApplyVerification([]Correction{
+		{Domain: "a.com", TLD: "com", Previous: dns.StatusError, Status: dns.StatusTaken},
+		{Domain: "b.org", TLD: "org", Previous: dns.StatusError, Status: dns.StatusAvailable},
+	}, VerifyStats{Checked: 3, Verified: 2, Unverified: 1})
+	r.Finish(false)
+
+	var doc struct {
+		Available, Taken, Errors []struct{ Domain string }
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if len(doc.Available) != 1 || doc.Available[0].Domain != "b.org" {
+		t.Errorf("available = %+v, want [b.org]", doc.Available)
+	}
+	if len(doc.Taken) != 1 || doc.Taken[0].Domain != "a.com" {
+		t.Errorf("taken = %+v, want [a.com]", doc.Taken)
+	}
+	if len(doc.Errors) != 1 || doc.Errors[0].Domain != "c.net" {
+		t.Errorf("errors = %+v, want [c.net]", doc.Errors)
+	}
+}
+
+func TestJSONRenderer_ApplyVerificationKeepsEmptyArrays(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewJSONRenderer(&buf, io.Discard)
+	r.Start("test", 1)
+	r.Render(dns.Result{Domain: "a.com", TLD: "com", Status: dns.StatusError, Error: "boom"})
+	r.ApplyVerification([]Correction{{Domain: "a.com", TLD: "com", Previous: dns.StatusError, Status: dns.StatusTaken}}, VerifyStats{Checked: 1, Verified: 1})
+	r.Finish(false)
+
+	for _, want := range []string{`"available": []`, `"errors": []`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("output missing %s (must be an empty array, not null):\n%s", want, buf.String())
+		}
 	}
 }

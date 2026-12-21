@@ -39,19 +39,15 @@ func (r *CSVRenderer) Render(result dns.Result) {
 // appear in the error stream and is skipped for machine-parseable output.
 func (r *CSVRenderer) BeginVerification(_ int) {}
 
-// ApplyVerification corrects buffered results from available to taken.
-func (r *CSVRenderer) ApplyVerification(corrections []dns.Result, _ VerifyStats) {
+// ApplyVerification overwrites the status of each corrected buffered result.
+func (r *CSVRenderer) ApplyVerification(corrections []Correction, _ VerifyStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	corrected := make(map[string]bool, len(corrections))
-	for _, c := range corrections {
-		corrected[c.Domain] = true
-	}
-
+	corrected := correctedStatuses(corrections)
 	for i := range r.results {
-		if corrected[r.results[i].Domain] {
-			r.results[i].Status = dns.StatusTaken
+		if status, ok := corrected[r.results[i].Domain]; ok {
+			r.results[i].Status = status
 		}
 	}
 }

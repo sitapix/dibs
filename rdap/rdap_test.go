@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -70,10 +69,10 @@ func TestLookup_Registered(t *testing.T) {
 
 	bs := rdap.Bootstrap{"com": srv.URL + "/"}
 	client := rdap.NewClient(bs, 5*time.Second)
-	result := client.Lookup(context.Background(), "example.com", "com")
+	result := client.Lookup(context.Background(), "example.com")
 
-	if result.Status != rdap.Registered {
-		t.Errorf("expected Registered, got %v", result.Status)
+	if result != rdap.Registered {
+		t.Errorf("expected Registered, got %v", result)
 	}
 }
 
@@ -85,20 +84,20 @@ func TestLookup_NotFound(t *testing.T) {
 
 	bs := rdap.Bootstrap{"com": srv.URL + "/"}
 	client := rdap.NewClient(bs, 5*time.Second)
-	result := client.Lookup(context.Background(), "notregistered.com", "com")
+	result := client.Lookup(context.Background(), "notregistered.com")
 
-	if result.Status != rdap.NotFound {
-		t.Errorf("expected NotFound, got %v", result.Status)
+	if result != rdap.NotFound {
+		t.Errorf("expected NotFound, got %v", result)
 	}
 }
 
 func TestLookup_NoServer(t *testing.T) {
 	bs := rdap.Bootstrap{}
 	client := rdap.NewClient(bs, 5*time.Second)
-	result := client.Lookup(context.Background(), "example.io", "io")
+	result := client.Lookup(context.Background(), "example.io")
 
-	if result.Status != rdap.Unavailable {
-		t.Errorf("expected Unavailable, got %v", result.Status)
+	if result != rdap.Unavailable {
+		t.Errorf("expected Unavailable, got %v", result)
 	}
 }
 
@@ -110,10 +109,10 @@ func TestLookup_ServerError(t *testing.T) {
 
 	bs := rdap.Bootstrap{"com": srv.URL + "/"}
 	client := rdap.NewClient(bs, 5*time.Second)
-	result := client.Lookup(context.Background(), "example.com", "com")
+	result := client.Lookup(context.Background(), "example.com")
 
-	if result.Status != rdap.Error {
-		t.Errorf("expected Error, got %v", result.Status)
+	if result != rdap.Error {
+		t.Errorf("expected Error, got %v", result)
 	}
 }
 
@@ -126,43 +125,31 @@ func TestLookup_Timeout(t *testing.T) {
 
 	bs := rdap.Bootstrap{"com": srv.URL + "/"}
 	client := rdap.NewClient(bs, 100*time.Millisecond)
-	result := client.Lookup(context.Background(), "example.com", "com")
+	result := client.Lookup(context.Background(), "example.com")
 
-	if result.Status != rdap.Error {
-		t.Errorf("expected Error on timeout, got %v", result.Status)
+	if result != rdap.Error {
+		t.Errorf("expected Error on timeout, got %v", result)
 	}
 }
 
-func TestCacheBootstrap(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "rdap-bootstrap.json")
+// TestLookup_MultiLabelSuffix verifies that a domain under a multi-label
+// public suffix ("co.uk") is routed to the RDAP server of its top-level
+// domain ("uk"), which is how the IANA bootstrap registry is keyed.
+func TestLookup_MultiLabelSuffix(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
 
-	err := rdap.WriteBootstrapCache(path, []byte(testBootstrapJSON))
-	if err != nil {
-		t.Fatalf("write cache: %v", err)
-	}
+	client := rdap.NewClient(rdap.Bootstrap{"uk": srv.URL}, 5*time.Second)
+	result := client.Lookup(context.Background(), "foo.co.uk")
 
-	data, fresh, err := rdap.ReadBootstrapCache(path, 24*time.Hour)
-	if err != nil {
-		t.Fatalf("read cache: %v", err)
+	if result != rdap.Registered {
+		t.Errorf("expected Registered, got %v", result)
 	}
-	if !fresh {
-		t.Error("expected fresh cache")
-	}
-
-	bs, err := rdap.ParseBootstrap(data)
-	if err != nil {
-		t.Fatalf("parse cached: %v", err)
-	}
-	if _, ok := bs["com"]; !ok {
-		t.Error("expected com in cached bootstrap")
-	}
-}
-
-func TestCacheBootstrap_Missing(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nonexistent.json")
-	_, _, err := rdap.ReadBootstrapCache(path, 24*time.Hour)
-	if err != nil {
-		t.Errorf("missing file should return nil error, got: %v", err)
+	if gotPath != "/domain/foo.co.uk" {
+		t.Errorf("requested %q, want /domain/foo.co.uk", gotPath)
 	}
 }

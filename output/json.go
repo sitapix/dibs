@@ -89,28 +89,40 @@ func (r *JSONRenderer) Render(result dns.Result) {
 // appear in the error stream and is skipped for machine-parseable output.
 func (r *JSONRenderer) BeginVerification(_ int) {}
 
-// ApplyVerification moves corrected domains from Available to Taken and stores stats.
-func (r *JSONRenderer) ApplyVerification(corrections []dns.Result, stats VerifyStats) {
+// ApplyVerification moves each corrected domain into the array matching the
+// status RDAP established for it, and stores stats.
+func (r *JSONRenderer) ApplyVerification(corrections []Correction, stats VerifyStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	corrected := make(map[string]bool, len(corrections))
-	for _, c := range corrections {
-		corrected[c.Domain] = true
-	}
+	corrected := correctedStatuses(corrections)
 
-	var remaining []domainEntry
+	// Rebuilt slices are non-nil even when empty so they serialise as []
+	// rather than null.
+	available := make([]domainEntry, 0, len(r.doc.Available))
 	for _, d := range r.doc.Available {
-		if corrected[d.Domain] {
+		if corrected[d.Domain] == dns.StatusTaken {
 			r.doc.Taken = append(r.doc.Taken, d)
 		} else {
-			remaining = append(remaining, d)
+			available = append(available, d)
 		}
 	}
-	if remaining == nil {
-		remaining = []domainEntry{}
+
+	errs := make([]errorEntry, 0, len(r.doc.Errors))
+	for _, e := range r.doc.Errors {
+		entry := domainEntry{Domain: e.Domain, TLD: e.TLD}
+		switch status, ok := corrected[e.Domain]; {
+		case !ok:
+			errs = append(errs, e)
+		case status == dns.StatusAvailable:
+			available = append(available, entry)
+		default:
+			r.doc.Taken = append(r.doc.Taken, entry)
+		}
 	}
-	r.doc.Available = remaining
+
+	r.doc.Available = available
+	r.doc.Errors = errs
 
 	r.doc.Verify = &verifyInfo{
 		Verified:   stats.Verified,

@@ -11,7 +11,7 @@ import "golang.org/x/net/publicsuffix"
 // (public for cookie scoping, not registrable via a registrar).
 //
 // Callers that validate user input MUST check icann. Callers that only need
-// the suffix for display or RDAP routing can discard it.
+// the suffix for display can discard it.
 func Suffix(domain string) (suffix string, icann bool) {
 	return publicsuffix.PublicSuffix(domain)
 }

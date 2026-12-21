@@ -217,7 +217,8 @@ dibs --no-doh orbit
 - **RDAP verification.** `--verify` cross-checks available domains against the
   actual registry
   ([RFC 7480](https://datatracker.ietf.org/doc/html/rfc7480)). Catches domains
-  that are registered but have no DNS set up.
+  that are registered but have no DNS set up, and settles lookups that ended
+  in a DNS error.
 - **Fast.** 100 parallel DNS queries by default, up to 500. Smart defaults
   check the top 25 TLDs; `--all` sweeps all 1400+ ICANN TLDs.
 - **Flexible output.** Terminal with colors and progress bar, JSON, or CSV.
@@ -234,9 +235,22 @@ dibs --no-doh orbit
    [IANA](https://data.iana.org/TLD/tlds-alpha-by-domain.txt)
 2. Caches it locally for 24 hours (`~/.cache/dibs/tlds.txt`)
 3. Fires off parallel DNS A-record lookups via DoH
-   ([RFC 8484](https://datatracker.ietf.org/doc/html/rfc8484) wire format) or
-   system DNS
+   ([RFC 8484](https://datatracker.ietf.org/doc/html/rfc8484) wire format), or
+   NS lookups via system DNS with `--no-doh`
 4. NXDOMAIN means available, NOERROR means taken
+
+Two cases would give wrong answers if dibs stopped there, so it handles them:
+
+- **Filtering resolvers.** A resolver with a blocklist answers NXDOMAIN for
+  names it blocks, even though they are registered. A genuine NXDOMAIN carries
+  an SOA record ([RFC 2308](https://datatracker.ietf.org/doc/html/rfc2308)) and
+  a made-up one usually doesn't, so dibs reports an NXDOMAIN without one as an
+  error instead of "available".
+- **Wildcard TLDs.** A few TLDs (`.ws`, for example) answer every name, which
+  would make everything look taken. The first time a TLD says "taken", dibs
+  looks up a random name under it. If that also resolves, the TLD is a
+  wildcard, and a name only counts as taken when its answer differs from the
+  wildcard's. This costs at most one extra query per TLD.
 
 DNS is fast but it's really just a first pass. A domain can be registered
 without having any DNS set up, so it would look available when it's actually
@@ -256,15 +270,16 @@ to sweep mode. Single-domain mode conflicts with `--all`, `--tlds`, `--file`,
 
 ### RDAP verification (`--verify`)
 
-With `--verify`, dibs goes back and double-checks the domains that DNS said
-were available:
+With `--verify`, dibs goes back and double-checks the domains that DNS
+couldn't settle: the ones it said were available, and the ones whose lookup
+ended in an error (a registered domain with broken nameservers, for example):
 
 1. Grabs the [IANA RDAP bootstrap](https://data.iana.org/rdap/dns.json) (also
    cached for 24 hours)
-2. For each "available" domain, asks the TLD's registry directly over HTTPS
+2. For each of those domains, asks the TLD's registry directly over HTTPS
    ([RFC 7480](https://datatracker.ietf.org/doc/html/rfc7480))
-3. If the registry says it exists (HTTP 200), it gets corrected to taken. If
-   the registry says it doesn't (HTTP 404), it's confirmed available.
+3. If the registry says it exists (HTTP 200), it's marked taken. If the
+   registry says it doesn't (HTTP 404), it's marked available.
 
 dibs talks to registries directly using the IANA bootstrap files, not through
 a redirect service. All gTLDs support RDAP, but some ccTLDs don't, so those
@@ -288,13 +303,14 @@ always has the final say.
 
 | Provider    | Default | Notes                                                                     |
 | ----------- | ------- | ------------------------------------------------------------------------- |
-| **Quad9**   | Yes     | Non-profit. [quad9.net](https://quad9.net)                                |
+| **Quad9**   | Yes     | Non-profit, unfiltered endpoint (`dns10`). [quad9.net](https://quad9.net) |
 | **Mullvad** |         | [mullvad.net](https://mullvad.net/en/help/dns-over-https-and-dns-over-tls) |
 | **NextDNS** |         | [nextdns.io](https://nextdns.io)                                          |
 | **AdGuard** |         | Unfiltered endpoint. [adguard-dns.io](https://adguard-dns.io)             |
 
-Built-in providers are limited to the non-registrar set above. Use `--doh-url`
-if you want a different resolver.
+Built-in providers are limited to the non-registrar set above, and all use
+unfiltered endpoints so that blocklists can't hide registered domains. Use
+`--doh-url` if you want a different resolver.
 
 Use `--rotate` to spread queries across all four providers, or `--no-doh` to
 skip DoH entirely and use system DNS (faster, but plaintext).

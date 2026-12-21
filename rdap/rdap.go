@@ -4,12 +4,9 @@ package rdap
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -24,20 +21,11 @@ const (
 	Error                     // network/server error
 )
 
-// Result holds the outcome of an RDAP lookup.
-type Result struct {
-	Domain string
-	TLD    string
-	Status Status
-	Error  string
-}
-
 // Bootstrap maps lowercase TLDs to their RDAP base URLs.
 type Bootstrap map[string]string
 
 // bootstrapJSON matches the IANA RDAP bootstrap format.
 type bootstrapJSON struct {
-	Version  string       `json:"version"`
 	Services [][][]string `json:"services"`
 }
 
@@ -75,73 +63,53 @@ func NewClient(bootstrap Bootstrap, timeout time.Duration) *Client {
 	}
 }
 
+// baseURL returns the RDAP service URL (with a trailing slash) for domain.
+// It is the longest-suffix match RFC 9224 prescribes: the bootstrap registry
+// is searched for each parent of domain in turn, so "foo.co.uk" is served by
+// the entry for "uk".
+func (c *Client) baseURL(domain string) (string, bool) {
+	suffix := strings.ToLower(domain)
+	for {
+		_, parent, found := strings.Cut(suffix, ".")
+		if !found {
+			return "", false
+		}
+		suffix = parent
+		if base, ok := c.bootstrap[suffix]; ok {
+			if !strings.HasSuffix(base, "/") {
+				base += "/"
+			}
+			return base, true
+		}
+	}
+}
+
 // Lookup checks whether a domain is registered via RDAP.
-func (c *Client) Lookup(ctx context.Context, domain, tld string) Result {
-	base, ok := c.bootstrap[strings.ToLower(tld)]
+func (c *Client) Lookup(ctx context.Context, domain string) Status {
+	base, ok := c.baseURL(domain)
 	if !ok {
-		return Result{Domain: domain, TLD: tld, Status: Unavailable}
+		return Unavailable
 	}
 
-	// Ensure base URL ends with /
-	if !strings.HasSuffix(base, "/") {
-		base += "/"
-	}
-
-	url := base + "domain/" + domain
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"domain/"+domain, nil)
 	if err != nil {
-		return Result{Domain: domain, TLD: tld, Status: Error, Error: err.Error()}
+		return Error
 	}
 	req.Header.Set("Accept", "application/rdap+json")
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return Result{Domain: domain, TLD: tld, Status: Error, Error: err.Error()}
+		return Error
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return Result{Domain: domain, TLD: tld, Status: Registered}
+		return Registered
 	case http.StatusNotFound:
-		return Result{Domain: domain, TLD: tld, Status: NotFound}
+		return NotFound
 	default:
-		return Result{Domain: domain, TLD: tld, Status: Error,
-			Error: fmt.Sprintf("RDAP HTTP %d", resp.StatusCode)}
+		return Error
 	}
-}
-
-// WriteBootstrapCache writes bootstrap data to a cache file.
-func WriteBootstrapCache(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o644)
-}
-
-// ReadBootstrapCache reads a cached bootstrap file.
-// Returns (nil, false, nil) if the file does not exist.
-func ReadBootstrapCache(path string, maxAge time.Duration) ([]byte, bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, false, err
-	}
-
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, false, err
-	}
-
-	fresh := maxAge > 0 && time.Since(info.ModTime()) < maxAge
-	return data, fresh, nil
 }

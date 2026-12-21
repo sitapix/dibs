@@ -125,7 +125,7 @@ func TestTerminalRenderer_BeginVerificationClearsProgressBarOnTTY(t *testing.T) 
 
 		out := buf.String()
 		clearIdx := strings.Index(out, clearLine)
-		bannerIdx := strings.Index(out, "Verifying 7 available domains via RDAP...")
+		bannerIdx := strings.Index(out, "Verifying 7 domains via RDAP...")
 		if clearIdx < 0 {
 			t.Fatalf("expected clearLine escape in output, got: %q", out)
 		}
@@ -146,7 +146,7 @@ func TestTerminalRenderer_BeginVerificationClearsProgressBarOnTTY(t *testing.T) 
 		if strings.Contains(out, clearLine) {
 			t.Errorf("non-TTY output should not contain clearLine escape, got: %q", out)
 		}
-		if !strings.Contains(out, "Verifying 3 available domains via RDAP...") {
+		if !strings.Contains(out, "Verifying 3 domains via RDAP...") {
 			t.Errorf("expected banner in output, got: %q", out)
 		}
 	})
@@ -160,7 +160,7 @@ func TestTerminalRenderer_ApplyVerification(t *testing.T) {
 	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusAvailable})
 	r.Render(dns.Result{Domain: "c.net", TLD: "net", Status: dns.StatusTaken})
 
-	corrections := []dns.Result{{Domain: "a.com", TLD: "com", Status: dns.StatusTaken}}
+	corrections := []Correction{{Domain: "a.com", TLD: "com", Status: dns.StatusTaken}}
 	stats := VerifyStats{Checked: 2, Verified: 1, Unverified: 1}
 	r.ApplyVerification(corrections, stats)
 	r.Finish(false)
@@ -174,5 +174,34 @@ func TestTerminalRenderer_ApplyVerification(t *testing.T) {
 	}
 	if !strings.Contains(out, "Verified") {
 		t.Error("expected verify summary in output")
+	}
+}
+
+func TestTerminalRenderer_ApplyVerificationResolvesErrors(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewTerminalRenderer(&buf, false, true)
+	r.Start("test", 3)
+	r.Render(dns.Result{Domain: "a.com", TLD: "com", Status: dns.StatusAvailable})
+	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusError, Error: "DNS error (SERVFAIL)"})
+	r.Render(dns.Result{Domain: "c.net", TLD: "net", Status: dns.StatusError, Error: "DNS error (SERVFAIL)"})
+
+	r.ApplyVerification([]Correction{
+		{Domain: "b.org", TLD: "org", Previous: dns.StatusError, Status: dns.StatusTaken},
+		{Domain: "c.net", TLD: "net", Previous: dns.StatusError, Status: dns.StatusAvailable},
+	}, VerifyStats{Checked: 3, Verified: 3})
+	r.Finish(false)
+
+	out := buf.String()
+	for _, want := range []string{
+		"b.org                           taken (confirmed via RDAP)",
+		"c.net                           available (confirmed via RDAP)",
+		"Found 2 available domains out of 3 checked",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "registered, no DNS") {
+		t.Errorf("an errored domain must not be described as \"registered, no DNS\":\n%s", out)
 	}
 }
