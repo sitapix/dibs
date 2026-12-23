@@ -14,7 +14,7 @@ func makeResult(domain, tld string, status dns.DomainStatus, errMsg string) dns.
 
 func TestTerminal_ShowsAvailable(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, false, true)
+	r := NewTerminalRenderer(&buf, true)
 	r.Start("mybrand", 3)
 	r.Render(makeResult("mybrand.xyz", "xyz", dns.StatusAvailable, ""))
 	r.Finish(false)
@@ -28,26 +28,9 @@ func TestTerminal_ShowsAvailable(t *testing.T) {
 	}
 }
 
-func TestTerminal_QuietHidesTaken(t *testing.T) {
-	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, true, true)
-	r.Start("mybrand", 3)
-	r.Render(makeResult("mybrand.com", "com", dns.StatusTaken, ""))
-	r.Render(makeResult("mybrand.xyz", "xyz", dns.StatusAvailable, ""))
-	r.Finish(false)
-
-	out := buf.String()
-	if strings.Contains(out, "mybrand.com") {
-		t.Errorf("quiet mode should hide taken domain mybrand.com, got: %q", out)
-	}
-	if !strings.Contains(out, "mybrand.xyz") {
-		t.Errorf("quiet mode should still show available mybrand.xyz, got: %q", out)
-	}
-}
-
 func TestTerminal_NoColorHasNoANSI(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, false, true)
+	r := NewTerminalRenderer(&buf, true)
 	r.Start("mybrand", 2)
 	r.Render(makeResult("mybrand.com", "com", dns.StatusTaken, ""))
 	r.Render(makeResult("mybrand.xyz", "xyz", dns.StatusAvailable, ""))
@@ -61,7 +44,7 @@ func TestTerminal_NoColorHasNoANSI(t *testing.T) {
 
 func TestTerminal_SummaryShowsCountAndPercent(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, false, true)
+	r := NewTerminalRenderer(&buf, true)
 	r.Start("mybrand", 4)
 	r.Render(makeResult("mybrand.com", "com", dns.StatusTaken, ""))
 	r.Render(makeResult("mybrand.xyz", "xyz", dns.StatusAvailable, ""))
@@ -84,7 +67,7 @@ func TestTerminal_SummaryShowsCountAndPercent(t *testing.T) {
 
 func TestTerminal_PartialShowsInterrupted(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, false, true)
+	r := NewTerminalRenderer(&buf, true)
 	r.Start("mybrand", 10)
 	r.Render(makeResult("mybrand.com", "com", dns.StatusTaken, ""))
 	r.Render(makeResult("mybrand.xyz", "xyz", dns.StatusAvailable, ""))
@@ -154,14 +137,14 @@ func TestTerminalRenderer_BeginVerificationClearsProgressBarOnTTY(t *testing.T) 
 
 func TestTerminalRenderer_ApplyVerification(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, false, true)
+	r := NewTerminalRenderer(&buf, true)
 	r.Start("test", 3)
 	r.Render(dns.Result{Domain: "a.com", TLD: "com", Status: dns.StatusAvailable})
 	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusAvailable})
 	r.Render(dns.Result{Domain: "c.net", TLD: "net", Status: dns.StatusTaken})
 
 	corrections := []Correction{{Domain: "a.com", TLD: "com", Status: dns.StatusTaken}}
-	stats := VerifyStats{Checked: 2, Verified: 1, Unverified: 1}
+	stats := VerifyStats{Checked: 2, Verified: 1, Unverified: []Unverified{{Domain: "u.test", Previous: dns.StatusAvailable, Reason: "some reason"}}}
 	r.ApplyVerification(corrections, stats)
 	r.Finish(false)
 
@@ -175,11 +158,16 @@ func TestTerminalRenderer_ApplyVerification(t *testing.T) {
 	if !strings.Contains(out, "Verified") {
 		t.Error("expected verify summary in output")
 	}
+	for _, want := range []string{"unverified (some reason)", "(1 unverified)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
 }
 
 func TestTerminalRenderer_ApplyVerificationResolvesErrors(t *testing.T) {
 	var buf bytes.Buffer
-	r := NewTerminalRenderer(&buf, false, true)
+	r := NewTerminalRenderer(&buf, true)
 	r.Start("test", 3)
 	r.Render(dns.Result{Domain: "a.com", TLD: "com", Status: dns.StatusAvailable})
 	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusError, Error: "DNS error (SERVFAIL)"})

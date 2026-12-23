@@ -25,9 +25,17 @@ type Renderer interface {
 
 // VerifyStats holds RDAP verification statistics.
 type VerifyStats struct {
-	Checked    int // domains sent to RDAP
-	Verified   int // RDAP gave a definitive answer (registered or not found)
-	Unverified int // no RDAP server for the TLD, or the lookup failed
+	Checked    int          // domains sent to RDAP
+	Verified   int          // RDAP gave a definitive answer (registered or not found)
+	Unverified []Unverified // domains RDAP could not settle
+}
+
+// Unverified is a domain RDAP gave no definitive answer for, so its status
+// is still only what DNS reported.
+type Unverified struct {
+	Domain   string
+	Previous dns.DomainStatus // what DNS reported
+	Reason   string
 }
 
 // Correction is a previously rendered domain whose status the registry

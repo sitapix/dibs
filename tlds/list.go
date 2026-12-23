@@ -40,14 +40,16 @@ func Parse(raw string) []string {
 }
 
 // ParseCustom splits a comma-separated list of TLDs, trims whitespace from
-// each entry, lowercases it, and discards empty tokens.
+// each entry, lowercases it, drops a leading or trailing dot (".com"), and
+// discards empty tokens and duplicates.
 func ParseCustom(csv string) []string {
 	parts := strings.Split(csv, ",")
 	var result []string
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		p = strings.ToLower(p)
-		if p != "" {
+		p = strings.TrimSuffix(strings.TrimPrefix(p, "."), ".")
+		if p != "" && !slices.Contains(result, p) {
 			result = append(result, p)
 		}
 	}

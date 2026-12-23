@@ -113,7 +113,7 @@ func TestCSVApplyVerificationResolvesErrors(t *testing.T) {
 	r.Render(dns.Result{Domain: "b.org", TLD: "org", Status: dns.StatusError, Error: "boom"})
 	r.ApplyVerification([]Correction{
 		{Domain: "a.com", TLD: "com", Previous: dns.StatusError, Status: dns.StatusAvailable},
-	}, VerifyStats{Checked: 2, Verified: 1, Unverified: 1})
+	}, VerifyStats{Checked: 2, Verified: 1, Unverified: []Unverified{{Domain: "u.test", Previous: dns.StatusAvailable, Reason: "some reason"}}})
 	r.Finish(false)
 
 	out := buf.String()

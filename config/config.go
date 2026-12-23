@@ -19,8 +19,11 @@ type Config struct {
 	MaxParallel int
 	Timeout     int
 	Retries     int
-	Provider    string
-	DohURL      string
+	// retriesSet records that a config file set Retries, so that Merge can
+	// tell "retries=0" from a missing key.
+	retriesSet bool
+	Provider   string
+	DohURL     string
 
 	// Output / behaviour flags
 	All     bool
@@ -96,6 +99,12 @@ func ParseFile(path string) (Config, error) {
 			if err != nil {
 				return Config{}, fmt.Errorf("config: line %d: %s must be an integer: %w", lineNum, key, err)
 			}
+			// Merge reads a zero as "not set", so an invalid zero has to be
+			// caught here rather than by Validate.
+			if n == 0 && key != "retries" {
+				return Config{}, fmt.Errorf("config: line %d: %s must be at least 1", lineNum, key)
+			}
+			cfg.retriesSet = cfg.retriesSet || key == "retries"
 			*dst = n
 			continue
 		}
@@ -114,12 +123,17 @@ func ParseFile(path string) (Config, error) {
 
 // Merge combines base and file configs. For each field, the file value is used
 // when it is non-zero/non-empty; otherwise the base value is kept.
+// Retries is the exception: a file may set it to zero.
 func Merge(base, file Config) Config {
+	retries := base.Retries
+	if file.retriesSet || file.Retries != 0 {
+		retries = file.Retries
+	}
 	return Config{
 		Parallel:    cmp.Or(file.Parallel, base.Parallel),
 		MaxParallel: cmp.Or(file.MaxParallel, base.MaxParallel),
 		Timeout:     cmp.Or(file.Timeout, base.Timeout),
-		Retries:     cmp.Or(file.Retries, base.Retries),
+		Retries:     retries,
 		Provider:    cmp.Or(file.Provider, base.Provider),
 		DohURL:      cmp.Or(file.DohURL, base.DohURL),
 		All:         file.All || base.All,

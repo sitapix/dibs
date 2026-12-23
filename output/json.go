@@ -24,9 +24,16 @@ type errorEntry struct {
 
 // verifyInfo holds RDAP verification metadata written to the JSON output.
 type verifyInfo struct {
-	Verified   int `json:"verified"`
-	Unverified int `json:"unverified"`
-	Corrected  int `json:"corrected"`
+	Verified          int               `json:"verified"`
+	Unverified        int               `json:"unverified"`
+	Corrected         int               `json:"corrected"`
+	UnverifiedDomains []unverifiedEntry `json:"unverified_domains"`
+}
+
+// unverifiedEntry is a domain RDAP could not settle, and why.
+type unverifiedEntry struct {
+	Domain string `json:"domain"`
+	Reason string `json:"reason"`
 }
 
 // jsonDocument is the top-level JSON object written on Finish.
@@ -42,10 +49,11 @@ type jsonDocument struct {
 
 // JSONRenderer collects results and writes a single JSON document on Finish.
 type JSONRenderer struct {
-	w      io.Writer
-	stderr io.Writer
-	mu     sync.Mutex
-	doc    jsonDocument
+	w       io.Writer
+	stderr  io.Writer
+	mu      sync.Mutex
+	results []dns.Result
+	doc     jsonDocument
 }
 
 // NewJSONRenderer creates a JSONRenderer that writes JSON to w and warnings to stderr.
@@ -69,65 +77,39 @@ func (r *JSONRenderer) Start(query string, _ int) {
 	r.doc.Query = query
 }
 
-// Render accumulates a single lookup result.
+// Render buffers a single lookup result.
 func (r *JSONRenderer) Render(result dns.Result) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	r.doc.Checked++
-	switch result.Status {
-	case dns.StatusAvailable:
-		r.doc.Available = append(r.doc.Available, domainEntry{Domain: result.Domain, TLD: result.TLD})
-	case dns.StatusTaken:
-		r.doc.Taken = append(r.doc.Taken, domainEntry{Domain: result.Domain, TLD: result.TLD})
-	default:
-		r.doc.Errors = append(r.doc.Errors, errorEntry{Domain: result.Domain, TLD: result.TLD, Error: result.Error})
-	}
+	r.results = append(r.results, result)
 }
 
 // BeginVerification: JSON is buffered; any "verifying..." banner would only
 // appear in the error stream and is skipped for machine-parseable output.
 func (r *JSONRenderer) BeginVerification(_ int) {}
 
-// ApplyVerification moves each corrected domain into the array matching the
-// status RDAP established for it, and stores stats.
+// ApplyVerification overwrites the status of each corrected buffered result
+// and stores stats.
 func (r *JSONRenderer) ApplyVerification(corrections []Correction, stats VerifyStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	corrected := correctedStatuses(corrections)
-
-	// Rebuilt slices are non-nil even when empty so they serialise as []
-	// rather than null.
-	available := make([]domainEntry, 0, len(r.doc.Available))
-	for _, d := range r.doc.Available {
-		if corrected[d.Domain] == dns.StatusTaken {
-			r.doc.Taken = append(r.doc.Taken, d)
-		} else {
-			available = append(available, d)
+	for i := range r.results {
+		if status, ok := corrected[r.results[i].Domain]; ok {
+			r.results[i].Status = status
 		}
 	}
 
-	errs := make([]errorEntry, 0, len(r.doc.Errors))
-	for _, e := range r.doc.Errors {
-		entry := domainEntry{Domain: e.Domain, TLD: e.TLD}
-		switch status, ok := corrected[e.Domain]; {
-		case !ok:
-			errs = append(errs, e)
-		case status == dns.StatusAvailable:
-			available = append(available, entry)
-		default:
-			r.doc.Taken = append(r.doc.Taken, entry)
-		}
+	unverified := make([]unverifiedEntry, 0, len(stats.Unverified))
+	for _, u := range stats.Unverified {
+		unverified = append(unverified, unverifiedEntry{Domain: u.Domain, Reason: u.Reason})
 	}
-
-	r.doc.Available = available
-	r.doc.Errors = errs
-
 	r.doc.Verify = &verifyInfo{
-		Verified:   stats.Verified,
-		Unverified: stats.Unverified,
-		Corrected:  len(corrections),
+		Verified:          stats.Verified,
+		Unverified:        len(unverified),
+		Corrected:         len(corrections),
+		UnverifiedDomains: unverified,
 	}
 }
 
@@ -137,6 +119,18 @@ func (r *JSONRenderer) Finish(partial bool) {
 	defer r.mu.Unlock()
 
 	r.doc.Partial = partial
+	r.doc.Checked = len(r.results)
+	for _, result := range r.results {
+		entry := domainEntry{Domain: result.Domain, TLD: result.TLD}
+		switch result.Status {
+		case dns.StatusAvailable:
+			r.doc.Available = append(r.doc.Available, entry)
+		case dns.StatusTaken:
+			r.doc.Taken = append(r.doc.Taken, entry)
+		default:
+			r.doc.Errors = append(r.doc.Errors, errorEntry{Domain: result.Domain, TLD: result.TLD, Error: result.Error})
+		}
+	}
 
 	enc := json.NewEncoder(r.w)
 	enc.SetIndent("", "  ")
