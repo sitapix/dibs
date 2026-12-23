@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sitapix/dibs/cache"
+	"github.com/sitapix/dibs/config"
 	"github.com/sitapix/dibs/dns"
 	"github.com/sitapix/dibs/output"
 	"github.com/sitapix/dibs/rdap"
@@ -90,6 +94,12 @@ func TestReorderArgsDoubleDash(t *testing.T) {
 	want := []string{"--json", "--", "-weird"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("reorderArgs(--json -- -weird) = %v, want %v", got, want)
+	}
+	// A name before the terminator must not strand "--" as a second name.
+	got = reorderArgs(newCLIFlags(io.Discard).fs, []string{"orbit", "--json", "--"})
+	want = []string{"--json", "--", "orbit"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("reorderArgs(orbit --json --) = %v, want %v", got, want)
 	}
 }
 
@@ -178,6 +188,8 @@ func TestParseFullDomain(t *testing.T) {
 		{"fake tld rejected", "this.tld", "", "", true},
 		{"fake tld with extra labels", "test.this.tld", "", "", true},
 		{"unknown tld rejected", "foo.weirdtld", "", "", true},
+		{"tld newer than the psl", "orbit.web", "orbit", "web", false},
+		{"subdomain of a newer tld", "a.orbit.web", "", "", true},
 		{"psl private suffix rejected", "foo.github.io", "", "", true},
 
 		// Malformed inputs.
@@ -197,7 +209,7 @@ func TestParseFullDomain(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			label, tld, err := parseFullDomain(tt.input)
+			label, tld, err := parseFullDomain(tt.input, func(tld string) bool { return tld == "web" })
 			if tt.wantErr {
 				if err == nil {
 					t.Errorf("parseFullDomain(%q) = (%q, %q, nil), want error", tt.input, label, tld)
@@ -295,6 +307,7 @@ func TestRegistryStatus(t *testing.T) {
 		{rdap.Registered, dns.StatusTaken, true},
 		{rdap.NotFound, dns.StatusAvailable, true},
 		{rdap.Unavailable, 0, false},
+		{rdap.Refused, 0, false},
 		{rdap.Error, 0, false},
 	}
 	for _, tt := range tests {
@@ -303,5 +316,111 @@ func TestRegistryStatus(t *testing.T) {
 			t.Errorf("registryStatus(%v) = (%v, %v), want (%v, %v)",
 				tt.verdict, status, verified, tt.wantStatus, tt.wantVerified)
 		}
+	}
+}
+
+func TestCollectDomainsFromFile(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string
+		args    []string
+		want    []string
+		wantErr string
+	}{
+		{"full domains", "gridbuzz.tv\nFoo.co.uk\n", nil, []string{"gridbuzz.tv", "foo.co.uk"}, ""},
+		{"bare names", "grid\nclue\n", []string{"--tlds", "tv,buzz"}, []string{"grid.tv", "grid.buzz", "clue.tv", "clue.buzz"}, ""},
+		{"mixed, duplicates dropped", "grid.buzz\ngrid\n", []string{"--tlds", "tv,buzz"}, []string{"grid.buzz", "grid.tv"}, ""},
+		{"byte order mark and case", "\ufeffGrid\r\ngrid\r\n", []string{"--tlds", "tv"}, []string{"grid.tv"}, ""},
+		{"empty file", "# nothing\n", []string{"--tlds", "tv"}, nil, ""},
+		{"subdomain rejected", "mail.google.com\n", nil, nil, "did you mean"},
+		{"invalid name rejected", "my brand\n", nil, nil, "invalid character"},
+		{"sweep flags need a bare name", "grid.tv\n", []string{"--tlds", "com"}, nil, "--tlds cannot be combined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			isolateConfig(t)
+			path := filepath.Join(t.TempDir(), "names")
+			if err := os.WriteFile(path, []byte(tt.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cli := newCLIFlags(io.Discard)
+			if err := cli.fs.Parse(append([]string{"--file", path}, tt.args...)); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadConfig(cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, got, err := collectDomains(cfg, cli, strings.NewReader(""), io.Discard)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want it to mention %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %v, err %v; want %v", got, err, tt.want)
+			}
+		})
+	}
+}
+
+// Each of these used to run a different check from the one asked for, or
+// report nonsense as available. All must fail before any lookup.
+func TestRejectsMisleadingInput(t *testing.T) {
+	isolateConfig(t)
+	// Seed the TLD cache so rejecting an unknown TLD needs no network.
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if err := cache.Write(cacheFilePath(), []byte("COM\nWEB\n")); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		args    []string
+		wantErr string
+	}{
+		{[]string{"--tlds", "notatld", "orbit"}, "not an ICANN TLD"},
+		{[]string{"--tlds", "c om", "orbit"}, "invalid TLD"},
+		{[]string{"--tlds", "co..uk", "orbit"}, "invalid TLD"},
+		{[]string{"--tlds", ",", "orbit"}, "no TLDs match"},
+		{[]string{"--min-length", "90", "orbit"}, "no TLDs match"},
+		{[]string{"--tlds", "", "orbit"}, "--tlds needs a value"},
+		{[]string{"--file", ""}, "--file needs a value"},
+		{[]string{"--file", "names.txt", "orbit"}, "--file cannot be combined"},
+		{[]string{"--doh-url", "notaurl", "orbit"}, "--doh-url must be"},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			var stderr strings.Builder
+			code := run(tt.args, io.Discard, &stderr, strings.NewReader(""))
+			if code != exitError || !strings.Contains(stderr.String(), tt.wantErr) {
+				t.Errorf("exit %d, stderr %q; want exit 1 mentioning %q", code, stderr.String(), tt.wantErr)
+			}
+		})
+	}
+	// .web is newer than the embedded suffix list but is on IANA's.
+	if err := validateTLDs([]string{"web"}, config.Default(), io.Discard); err != nil {
+		t.Errorf("validateTLDs(web) = %v, want nil", err)
+	}
+}
+
+// An interrupted verification must account for every candidate rather than
+// leave the unasked ones looking confirmed.
+func TestVerifyInterruptedReportsUnverified(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	bootstrap := `{"services":[[["com"],["http://127.0.0.1:1/"]]]}`
+	if err := cache.Write(rdapCacheFilePath(), []byte(bootstrap)); err != nil {
+		t.Fatal(err)
+	}
+	var candidates []dns.Result
+	for _, d := range []string{"a.com", "b.com", "c.com", "d.com"} {
+		candidates = append(candidates, dns.Result{Domain: d, TLD: "com", Status: dns.StatusAvailable})
+	}
+	cfg := config.Default()
+	cfg.Parallel = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, stats := runRDAPVerify(ctx, candidates, cfg, io.Discard)
+	if len(stats.Unverified) != len(candidates) {
+		t.Errorf("%d unverified, want all %d", len(stats.Unverified), len(candidates))
 	}
 }

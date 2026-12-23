@@ -59,7 +59,7 @@ PLATFORM="$(detect_platform)"
 info "Detected platform: $PLATFORM"
 
 info "Fetching latest release..."
-LATEST=$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest" | grep -oE '[^/]+$')
+LATEST=$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest" | grep -oE '[^/]+$' || true)
 [[ -n "$LATEST" ]] || die "Could not determine latest release"
 success "Latest release: $LATEST"
 
@@ -71,25 +71,19 @@ info "Downloading $BINARY-$PLATFORM..."
 curl -fsSL "$DOWNLOAD_URL" -o "$TMP" || die "Download failed. Check https://github.com/$REPO/releases for available binaries."
 
 CHECKSUMS_URL="https://github.com/$REPO/releases/download/$LATEST/checksums.txt"
-if CHECKSUMS=$(curl -fsSL "$CHECKSUMS_URL" 2>/dev/null); then
-    EXPECTED=$(printf '%s' "$CHECKSUMS" | grep "$BINARY-$PLATFORM" | awk '{print $1}')
-    if [[ -n "$EXPECTED" ]]; then
-        if command -v sha256sum &>/dev/null; then
-            ACTUAL=$(sha256sum "$TMP" | awk '{print $1}')
-        elif command -v shasum &>/dev/null; then
-            ACTUAL=$(shasum -a 256 "$TMP" | awk '{print $1}')
-        else
-            ACTUAL=""
-        fi
+CHECKSUMS=$(curl -fsSL "$CHECKSUMS_URL") || die "Could not download checksums.txt; refusing to install an unverified binary."
+EXPECTED=$(printf '%s\n' "$CHECKSUMS" | awk -v f="$BINARY-$PLATFORM" '$2 == f {print $1}')
+[[ -n "$EXPECTED" ]] || die "checksums.txt has no entry for $BINARY-$PLATFORM."
 
-        if [[ -n "$ACTUAL" ]]; then
-            if [[ "$EXPECTED" != "$ACTUAL" ]]; then
-                die "Checksum mismatch! Expected: $EXPECTED, Got: $ACTUAL"
-            fi
-            success "Checksum verified"
-        fi
-    fi
+if command -v sha256sum &>/dev/null; then
+    ACTUAL=$(sha256sum "$TMP" | awk '{print $1}')
+elif command -v shasum &>/dev/null; then
+    ACTUAL=$(shasum -a 256 "$TMP" | awk '{print $1}')
+else
+    die "sha256sum or shasum is required to verify the download."
 fi
+[[ "$EXPECTED" == "$ACTUAL" ]] || die "Checksum mismatch! Expected: $EXPECTED, Got: $ACTUAL"
+success "Checksum verified"
 
 INSTALL_DIR="/usr/local/bin"
 if [[ ! -w "$INSTALL_DIR" ]]; then
@@ -98,7 +92,7 @@ if [[ ! -w "$INSTALL_DIR" ]]; then
 fi
 
 mv -- "$TMP" "$INSTALL_DIR/$BINARY" || die "Failed to install to $INSTALL_DIR"
-chmod +x "$INSTALL_DIR/$BINARY"
+chmod 755 "$INSTALL_DIR/$BINARY"
 trap - EXIT
 
 success "Installed to $INSTALL_DIR/$BINARY"

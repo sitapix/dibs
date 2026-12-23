@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,5 +153,90 @@ func TestLookup_MultiLabelSuffix(t *testing.T) {
 	}
 	if gotPath != "/domain/foo.co.uk" {
 		t.Errorf("requested %q, want /domain/foo.co.uk", gotPath)
+	}
+}
+
+// Registries refuse over-quota clients with 403 (GoDaddy's .tv and .buzz) or
+// 429. Neither says anything about the domain.
+func TestLookup_Refused(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(code)
+		}))
+		client := rdap.NewClient(rdap.Bootstrap{"tv": srv.URL}, 5*time.Second)
+		if got := client.Lookup(context.Background(), "example.tv"); got != rdap.Refused {
+			t.Errorf("HTTP %d: got %v, want Refused", code, got)
+		}
+		srv.Close()
+	}
+}
+
+func TestLookup_RetriesAfterRefusal(t *testing.T) {
+	for _, header := range []string{"0", ""} { // server-named and default delay
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				if header != "" {
+					w.Header().Set("Retry-After", header)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		client := rdap.NewClient(rdap.Bootstrap{"tv": srv.URL}, 5*time.Second)
+		if got := client.Lookup(context.Background(), "example.tv"); got != rdap.NotFound {
+			t.Errorf("Retry-After %q: got %v, want NotFound", header, got)
+		}
+		srv.Close()
+	}
+}
+
+// A long Retry-After is not waited out, and the server is then left alone.
+func TestLookup_StopsAskingRefusingServer(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := rdap.NewClient(rdap.Bootstrap{"tv": srv.URL, "buzz": srv.URL}, 5*time.Second)
+	for _, d := range []string{"a.tv", "b.tv", "c.buzz"} {
+		if got := client.Lookup(context.Background(), d); got != rdap.Refused {
+			t.Errorf("%s: got %v, want Refused", d, got)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Errorf("server got %d queries, want 1", hits.Load())
+	}
+}
+
+func TestLookup_LimitsConcurrencyPerServer(t *testing.T) {
+	var active, peak atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		time.Sleep(20 * time.Millisecond)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := rdap.NewClient(rdap.Bootstrap{"tv": srv.URL}, 5*time.Second)
+	var wg sync.WaitGroup
+	for range 30 {
+		wg.Go(func() {
+			if got := client.Lookup(context.Background(), "a.tv"); got != rdap.NotFound {
+				t.Errorf("got %v, want NotFound", got)
+			}
+		})
+	}
+	wg.Wait()
+	if peak.Load() > 4 {
+		t.Errorf("peak concurrency %d, want at most 4", peak.Load())
 	}
 }

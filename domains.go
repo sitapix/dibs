@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/sitapix/dibs/config"
@@ -20,6 +23,9 @@ import (
 func collectDomains(cfg config.Config, cli *cliFlags, stdin io.Reader, stderr io.Writer) (names, allDomains []string, err error) {
 	fs := cli.fs
 	if cfg.File != "" {
+		if fs.NArg() > 0 {
+			return nil, nil, fmt.Errorf("--file cannot be combined with a name argument: %s", quoteArgs(fs.Args()))
+		}
 		names, err = readDomainsFromFile(cfg.File)
 		if err != nil {
 			return nil, nil, err
@@ -48,7 +54,7 @@ func collectDomains(cfg config.Config, cli *cliFlags, stdin io.Reader, stderr io
 		if err := cli.rejectSingleDomainConflicts(); err != nil {
 			return nil, nil, err
 		}
-		label, tld, err := parseFullDomain(names[0])
+		label, tld, err := parseFullDomain(names[0], ianaLookup(cfg, stderr))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -57,29 +63,82 @@ func collectDomains(cfg config.Config, cli *cliFlags, stdin io.Reader, stderr io
 		return names, []string{label + "." + tld}, nil
 	}
 
+	if cfg.File != "" {
+		allDomains, err = expandFileNames(names, cfg, cli, stderr)
+		return names, allDomains, err
+	}
+
+	if err := validateDomain(names[0]); err != nil {
+		return nil, nil, err
+	}
+	tldList, err := resolveTLDList(cfg, stderr)
+	if err != nil {
+		return nil, nil, err
+	}
+	return names, buildDomainList(names[0], tldList), nil
+}
+
+// expandFileNames turns the lines of a --file list into the domains to look
+// up. As on the command line, a line with a dot is a full domain checked on
+// its own, and any other line is swept across the TLD list. A file may mix
+// both; a domain reached twice is checked once.
+func expandFileNames(names []string, cfg config.Config, cli *cliFlags, stderr io.Writer) ([]string, error) {
+	// Validate every line before resolveTLDList, which may hit the network.
+	onIANAList := ianaLookup(cfg, stderr)
+	fullDomains := make(map[string]string)
+	sweep := false
 	for _, name := range names {
-		if err := validateDomain(name); err != nil {
-			if cfg.File != "" {
-				return nil, nil, fmt.Errorf("invalid domain %q: %w", name, err)
+		if !strings.Contains(name, ".") {
+			if err := validateDomain(name); err != nil {
+				return nil, fmt.Errorf("invalid domain %q: %w", name, err)
 			}
-			return nil, nil, err
+			sweep = true
+			continue
+		}
+		label, tld, err := parseFullDomain(name, onIANAList)
+		if err != nil {
+			return nil, fmt.Errorf("invalid domain %q: %w", name, err)
+		}
+		fullDomains[name] = label + "." + tld
+	}
+
+	var tldList []string
+	if sweep {
+		var err error
+		if tldList, err = resolveTLDList(cfg, stderr); err != nil {
+			return nil, err
+		}
+	} else if len(names) > 0 {
+		// With nothing to sweep, the TLD-selection flags would do nothing.
+		if err := cli.rejectSingleDomainConflicts(); err != nil {
+			return nil, err
 		}
 	}
 
-	tldList := resolveTLDList(cfg, stderr)
-	allDomains = make([]string, 0, len(names)*len(tldList))
+	var domains []string
+	seen := make(map[string]bool)
 	for _, name := range names {
-		allDomains = append(allDomains, buildDomainList(name, tldList)...)
+		expanded := []string{fullDomains[name]}
+		if fullDomains[name] == "" {
+			expanded = buildDomainList(name, tldList)
+		}
+		for _, d := range expanded {
+			if !seen[d] {
+				seen[d] = true
+				domains = append(domains, d)
+			}
+		}
 	}
-	return names, allDomains, nil
+	return domains, nil
 }
 
 // parseFullDomain splits a full domain like "vi.be" or "foo.co.uk" into its
 // registrable label and TLD via the Public Suffix List. It normalizes input
 // (trim whitespace, strip trailing FQDN dot, lowercase), rejects subdomain
 // inputs ("mail.google.com"), non-registrable suffixes, and labels that
-// fail validateDomain.
-func parseFullDomain(input string) (label, tld string, err error) {
+// fail validateDomain. onIANAList is consulted only for a TLD the embedded
+// Public Suffix List does not know.
+func parseFullDomain(input string, onIANAList func(tld string) bool) (label, tld string, err error) {
 	input = strings.TrimSpace(input)
 	input = strings.TrimSuffix(input, ".")
 	input = strings.ToLower(input)
@@ -91,7 +150,9 @@ func parseFullDomain(input string) (label, tld string, err error) {
 	// docs for the icann semantics. Power users wanting non-ICANN suffixes
 	// can fall back to the sweep form: `dibs <label> --tlds <tld>`.
 	suffix, icann := tlds.Suffix(input)
-	if !icann {
+	// An unknown TLD may just be newer than the PSL. A suffix with a dot is a
+	// private one (github.io), which the PSL does know.
+	if !icann && (strings.Contains(suffix, ".") || !onIANAList(suffix)) {
 		return "", "", fmt.Errorf("%q is not a registrable ICANN TLD", suffix)
 	}
 
@@ -139,8 +200,10 @@ func validateDomain(name string) error {
 	return nil
 }
 
-// buildDomainList creates fully-qualified domain names from a label and TLD list.
+// buildDomainList creates fully-qualified, lowercase domain names from a
+// label and TLD list.
 func buildDomainList(name string, tldList []string) []string {
+	name = strings.ToLower(name)
 	domains := make([]string, len(tldList))
 	for i, t := range tldList {
 		domains[i] = name + "." + t
@@ -160,7 +223,8 @@ func readDomainsFromFile(path string) ([]string, error) {
 	var names []string
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		// Windows editors may start the file with a byte order mark.
+		line := strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "\ufeff"))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -172,13 +236,43 @@ func readDomainsFromFile(path string) ([]string, error) {
 	return names, nil
 }
 
-// resolveTLDList determines the TLD list to use based on config flags.
-func resolveTLDList(cfg config.Config, stderr io.Writer) []string {
+// ianaLookup returns a function that reports whether a TLD is on IANA's
+// current list. The list is loaded on first use, since the embedded Public
+// Suffix List settles nearly every TLD without it.
+func ianaLookup(cfg config.Config, stderr io.Writer) func(tld string) bool {
+	list := sync.OnceValue(func() []string { return fetchAllTLDs(cfg.Refresh, stderr) })
+	return func(tld string) bool { return slices.Contains(list(), tld) }
+}
+
+// validateTLDs rejects --tlds entries that do not exist. DNS answers NXDOMAIN
+// for anything under a made-up TLD, which would read as "available".
+func validateTLDs(list []string, cfg config.Config, stderr io.Writer) error {
+	onIANAList := ianaLookup(cfg, stderr)
+	for _, tld := range list {
+		for _, label := range strings.Split(tld, ".") {
+			if err := validateDomain(label); err != nil {
+				return fmt.Errorf("invalid TLD %q: %w", tld, err)
+			}
+		}
+		// The embedded list may predate a new TLD, so ask IANA's.
+		if !tlds.IsICANN(tld) && !onIANAList(tld[strings.LastIndex(tld, ".")+1:]) {
+			return fmt.Errorf("%q is not an ICANN TLD", tld)
+		}
+	}
+	return nil
+}
+
+// resolveTLDList determines the TLD list to use based on config flags. It
+// never returns an empty list without an error.
+func resolveTLDList(cfg config.Config, stderr io.Writer) ([]string, error) {
 	var list []string
 
 	switch {
 	case cfg.TLDs != "":
 		list = tlds.ParseCustom(cfg.TLDs)
+		if err := validateTLDs(list, cfg, stderr); err != nil {
+			return nil, err
+		}
 	case cfg.All:
 		list = fetchAllTLDs(cfg.Refresh, stderr)
 	default:
@@ -195,5 +289,8 @@ func resolveTLDList(cfg config.Config, stderr io.Writer) []string {
 		list = tlds.Limit(list, cfg.Limit)
 	}
 
-	return list
+	if len(list) == 0 {
+		return nil, errors.New("no TLDs match the given options")
+	}
+	return list, nil
 }

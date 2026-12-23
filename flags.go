@@ -50,17 +50,17 @@ func newCLIFlags(stderr io.Writer) *cliFlags {
 	c.stringFlag("tlds", "Comma-separated list of TLDs to check", func(k *config.Config) *string { return &k.TLDs })
 	c.boolFlag("json", "Output results as JSON", func(k *config.Config) *bool { return &k.JSON })
 	c.boolFlag("csv", "Output results as CSV", func(k *config.Config) *bool { return &k.CSV })
-	c.boolFlag("quiet", "Only show available domains", func(k *config.Config) *bool { return &k.Quiet })
+	c.boolFlag("quiet", "Print only available names, one per line", func(k *config.Config) *bool { return &k.Quiet })
 	c.stringFlag("provider", "DoH provider: quad9, mullvad, nextdns, adguard", func(k *config.Config) *string { return &k.Provider })
 	c.boolFlag("rotate", "Rotate between DoH providers", func(k *config.Config) *bool { return &k.Rotate })
 	c.boolFlag("no-doh", "Use system DNS resolver instead of DoH", func(k *config.Config) *bool { return &k.NoDOH })
 	c.boolFlag("no-color", "Disable ANSI color output", func(k *config.Config) *bool { return &k.NoColor })
 	c.intFlag("parallel", "Number of parallel DNS queries", func(k *config.Config) *int { return &k.Parallel })
 	c.intFlag("timeout", "DNS query timeout in seconds", func(k *config.Config) *int { return &k.Timeout })
-	c.stringFlag("file", "Read domain names from file (one per line)", func(k *config.Config) *string { return &k.File })
+	c.stringFlag("file", "Read names or full domains from file (one per line)", func(k *config.Config) *string { return &k.File })
 	c.intFlag("min-length", "Minimum TLD length to check", func(k *config.Config) *int { return &k.MinLength })
 	c.intFlag("max-length", "Maximum TLD length to check", func(k *config.Config) *int { return &k.MaxLength })
-	c.stringFlag("sort", "Sort TLDs: alpha, length", func(k *config.Config) *string { return &k.Sort })
+	c.stringFlag("sort", "Sort results by TLD: alpha (A to Z), length (shortest first)", func(k *config.Config) *string { return &k.Sort })
 	c.intFlag("retries", "Number of retries on DNS error", func(k *config.Config) *int { return &k.Retries })
 	c.boolFlag("refresh", "Force refresh of cached TLD list", func(k *config.Config) *bool { return &k.Refresh })
 	c.stringFlag("doh-url", "Custom DoH resolver URL", func(k *config.Config) *string { return &k.DohURL })
@@ -105,6 +105,18 @@ func bindField[T any](c *cliFlags, name string, field func(*config.Config) *T) *
 	return field(&c.parsed)
 }
 
+// rejectEmptyValues returns an error if a flag that needs a value was given
+// an empty one, as in --file "$UNSET". Treating it as "not passed" would
+// quietly run something other than what was asked.
+func (c *cliFlags) rejectEmptyValues() error {
+	for _, name := range c.explicit("file", "tlds", "doh-url") {
+		if c.fs.Lookup(name).Value.String() == "" {
+			return fmt.Errorf("--%s needs a value", name)
+		}
+	}
+	return nil
+}
+
 // apply copies the flags that were explicitly passed on the command line
 // into cfg. Flags the user did not pass are left alone, so config-file
 // values and built-in defaults stay intact.
@@ -120,11 +132,13 @@ func (c *cliFlags) apply(cfg *config.Config) {
 // after the domain name (e.g. "dibs mybrand --json" works like "dibs --json mybrand").
 func reorderArgs(fs *flag.FlagSet, args []string) []string {
 	var flags, positional []string
+	terminated := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			// Everything after -- is positional.
-			positional = append(positional, args[i:]...)
+			positional = append(positional, args[i+1:]...)
+			terminated = true
 			break
 		}
 		if !strings.HasPrefix(arg, "-") {
@@ -138,6 +152,11 @@ func reorderArgs(fs *flag.FlagSet, args []string) []string {
 			i++
 			flags = append(flags, args[i])
 		}
+	}
+	if terminated {
+		// Keep the terminator ahead of every positional: the flag package
+		// stops at the first one and would take a later -- for a name.
+		flags = append(flags, "--")
 	}
 	return append(flags, positional...)
 }
@@ -154,14 +173,11 @@ func takesValue(fs *flag.FlagSet, name string) bool {
 }
 
 // rejectSingleDomainConflicts returns an error if any TLD-selection flag was
-// explicitly set on the command line while single-domain mode is active.
+// explicitly set on the command line while only full domains are being
+// checked, whether from the argument or from every line of a --file list.
 // Only CLI-explicit flags count, so defaults from the config file never
 // cause surprises. All conflicts are reported in a single error so the user
 // can fix them in one pass.
-//
-// Note: --file is intentionally NOT in sweepOnlyFlags. The single-domain
-// branch is only reachable when cfg.File == "", so --file can never reach
-// this check.
 func (c *cliFlags) rejectSingleDomainConflicts() error {
 	conflicts := c.explicit(sweepOnlyFlags...)
 	if len(conflicts) == 0 {
@@ -170,7 +186,7 @@ func (c *cliFlags) rejectSingleDomainConflicts() error {
 	for i, name := range conflicts {
 		conflicts[i] = "--" + name
 	}
-	return fmt.Errorf("%s cannot be combined with a full domain argument", strings.Join(conflicts, ", "))
+	return fmt.Errorf("%s cannot be combined with full domains", strings.Join(conflicts, ", "))
 }
 
 // tooManyArgsError reports extra positional arguments with a targeted hint

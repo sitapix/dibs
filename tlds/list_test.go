@@ -1,6 +1,7 @@
 package tlds_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/sitapix/dibs/tlds"
@@ -340,6 +341,24 @@ func TestSort_UnknownModePreservesOrder(t *testing.T) {
 	for i, w := range input {
 		if got[i] != w {
 			t.Errorf("Sort(unknown)[%d]: got %q, want %q (order should be preserved)", i, got[i], w)
+		}
+	}
+}
+
+func TestParseCustom_DotsAndDuplicates(t *testing.T) {
+	got := tlds.ParseCustom(".com,COM,co.uk.,com")
+	if !slices.Equal(got, []string{"com", "co.uk"}) {
+		t.Errorf("got %v, want [com co.uk]", got)
+	}
+}
+
+func TestIsICANN(t *testing.T) {
+	for tld, want := range map[string]bool{
+		"com": true, "co.uk": true, "ck": true, "github.io": true,
+		"notatld": false, "com.notatld": false,
+	} {
+		if got := tlds.IsICANN(tld); got != want {
+			t.Errorf("IsICANN(%q) = %v, want %v", tld, got, want)
 		}
 	}
 }

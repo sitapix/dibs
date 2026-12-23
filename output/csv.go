@@ -40,7 +40,9 @@ func (r *CSVRenderer) Render(result dns.Result) {
 func (r *CSVRenderer) BeginVerification(_ int) {}
 
 // ApplyVerification overwrites the status of each corrected buffered result.
-func (r *CSVRenderer) ApplyVerification(corrections []Correction, _ VerifyStats) {
+// The CSV columns have no room for "unverified", so those domains are
+// reported on stderr.
+func (r *CSVRenderer) ApplyVerification(corrections []Correction, stats VerifyStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -49,6 +51,9 @@ func (r *CSVRenderer) ApplyVerification(corrections []Correction, _ VerifyStats)
 		if status, ok := corrected[r.results[i].Domain]; ok {
 			r.results[i].Status = status
 		}
+	}
+	for _, u := range stats.Unverified {
+		fmt.Fprintf(r.stderr, "warning: %s unverified (%s)\n", u.Domain, u.Reason)
 	}
 }
 

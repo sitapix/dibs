@@ -405,3 +405,21 @@ func TestValidate_SortInvalidErrors(t *testing.T) {
 		t.Error("expected error for unrecognized sort value, got nil")
 	}
 }
+
+func TestParseFile_ZeroRetriesOverridesDefault(t *testing.T) {
+	file, err := config.ParseFile(writeTempConfig(t, "retries=0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := config.Merge(config.Default(), file).Retries; got != 0 {
+		t.Errorf("Retries = %d, want 0", got)
+	}
+}
+
+func TestParseFile_ZeroParallelOrTimeoutErrors(t *testing.T) {
+	for _, line := range []string{"parallel=0\n", "timeout=0\n"} {
+		if _, err := config.ParseFile(writeTempConfig(t, line)); err == nil {
+			t.Errorf("ParseFile(%q) succeeded, want an error", line)
+		}
+	}
+}

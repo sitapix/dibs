@@ -60,7 +60,7 @@ dibs --all orbit            # all 1400+ ICANN TLDs
 dibs orbit.dev              # one domain
 dibs foo.co.uk              # multi-label TLDs work too
 dibs --verify orbit         # confirm available names with the registry
-dibs --quiet orbit          # print available names and nothing else
+dibs --quiet orbit          # print available names only, one per line
 dibs                        # prompt for a name
 ```
 
@@ -74,8 +74,8 @@ dibs --tlds com,io,dev,app orbit   # these TLDs
 dibs --max-length 3 orbit          # TLDs of 3 characters or fewer
 dibs --min-length 4 orbit          # TLDs of 4 characters or more
 dibs --limit 50 --all orbit        # stop after 50 TLDs
-dibs --sort alpha orbit            # sort by name
-dibs --sort length orbit           # sort by length
+dibs --sort alpha orbit            # results by TLD, A to Z
+dibs --sort length orbit           # results by TLD, shortest first
 ```
 
 ### Output formats
@@ -103,18 +103,23 @@ JSON output looks like this:
 }
 ```
 
+`--quiet` prints bare names to stdout once every check is done. Lookup errors
+go to stderr. With `--verify`, stdout holds only the names a registry confirmed,
+and the unverified ones go to stderr too.
+
 ### Check a list of names
 
 ```bash
 dibs --file domains.txt
 ```
 
-Put one name on each line. Lines that start with `#` are comments.
+Put one name on each line. A line with a dot in it is a full domain, and dibs
+checks that domain alone. Lines that start with `#` are comments.
 
 ```text
 orbit
 atlas
-harbor
+harbor.dev
 ```
 
 ### Speed and retries
@@ -237,6 +242,13 @@ registered domain with broken nameservers, for example).
 dibs finds each registry's RDAP server in the bootstrap file and queries that
 server itself, with no redirect service in between. Every gTLD supports RDAP.
 Some ccTLDs don't, and their results stay unverified.
+
+Registries also limit how many RDAP queries they accept. dibs sends each server
+at most four queries at a time and retries a refused one twice. If the server
+still refuses, dibs stops asking it for the rest of the run. dibs marks each
+available domain it couldn't confirm as "unverified" and gives the reason. If
+the registry refused the query, try again later. JSON output lists these
+domains in `verify.unverified_domains`, and CSV output reports them on stderr.
 
 ## Limits
 

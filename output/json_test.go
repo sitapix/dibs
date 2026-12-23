@@ -138,7 +138,7 @@ func TestJSONRenderer_ApplyVerification(t *testing.T) {
 	r.Render(dns.Result{Domain: "c.net", TLD: "net", Status: dns.StatusTaken})
 
 	corrections := []Correction{{Domain: "a.com", TLD: "com", Status: dns.StatusTaken}}
-	stats := VerifyStats{Checked: 2, Verified: 1, Unverified: 1}
+	stats := VerifyStats{Checked: 2, Verified: 1, Unverified: []Unverified{{Domain: "u.test", Previous: dns.StatusAvailable, Reason: "some reason"}}}
 	r.ApplyVerification(corrections, stats)
 	r.Finish(false)
 
@@ -156,6 +156,10 @@ func TestJSONRenderer_ApplyVerification(t *testing.T) {
 	if int(verify["corrected"].(float64)) != 1 {
 		t.Error("expected corrected=1 in verify")
 	}
+	unverified := verify["unverified_domains"].([]any)
+	if len(unverified) != 1 || unverified[0].(map[string]any)["reason"] != "some reason" {
+		t.Errorf("unverified_domains = %v, want one entry with its reason", unverified)
+	}
 }
 
 func TestJSONRenderer_ApplyVerificationResolvesErrors(t *testing.T) {
@@ -169,7 +173,7 @@ func TestJSONRenderer_ApplyVerificationResolvesErrors(t *testing.T) {
 	r.ApplyVerification([]Correction{
 		{Domain: "a.com", TLD: "com", Previous: dns.StatusError, Status: dns.StatusTaken},
 		{Domain: "b.org", TLD: "org", Previous: dns.StatusError, Status: dns.StatusAvailable},
-	}, VerifyStats{Checked: 3, Verified: 2, Unverified: 1})
+	}, VerifyStats{Checked: 3, Verified: 2, Unverified: []Unverified{{Domain: "u.test", Previous: dns.StatusAvailable, Reason: "some reason"}}})
 	r.Finish(false)
 
 	var doc struct {

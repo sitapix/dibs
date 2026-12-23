@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -68,6 +69,11 @@ func run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 
 	resolver := buildResolver(cfg)
 	renderer := buildRenderer(cfg, stdout, stderr)
+	// The terminal shows results as they come in unless asked for an order.
+	// The other formats are read all at once, so there an order costs nothing.
+	if cfg.Sort != "" || cfg.JSON || cfg.CSV || cfg.Quiet {
+		renderer = output.NewOrderedRenderer(renderer, allDomains)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -77,6 +83,7 @@ func run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 
 	if cfg.Verify && !partial {
 		verifyResults(ctx, results, cfg, renderer, stderr)
+		partial = ctx.Err() != nil
 	}
 
 	renderer.Finish(partial)
@@ -90,6 +97,9 @@ func run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 // file, then explicit command-line flags, then NO_COLOR) and validates the
 // result.
 func loadConfig(cli *cliFlags) (config.Config, error) {
+	if err := cli.rejectEmptyValues(); err != nil {
+		return config.Config{}, err
+	}
 	fileCfg, err := config.ParseFile(configFilePath())
 	if err != nil {
 		return config.Config{}, err
@@ -108,6 +118,13 @@ func loadConfig(cli *cliFlags) (config.Config, error) {
 	}
 	if cfg.JSON && cfg.CSV {
 		return config.Config{}, errors.New("--json and --csv are mutually exclusive")
+	}
+
+	if cfg.DohURL != "" {
+		u, err := url.Parse(cfg.DohURL)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return config.Config{}, fmt.Errorf("--doh-url must be an http(s) URL, got %q", cfg.DohURL)
+		}
 	}
 
 	validProviders := make(map[string]bool)
@@ -172,9 +189,11 @@ func buildRenderer(cfg config.Config, stdout, stderr io.Writer) output.Renderer 
 		return output.NewJSONRenderer(stdout, stderr)
 	case cfg.CSV:
 		return output.NewCSVRenderer(stdout, stderr)
+	case cfg.Quiet:
+		return output.NewQuietRenderer(stdout, stderr)
 	default:
 		noColor := cfg.NoColor || !output.IsWriterTTY(stdout)
-		return output.NewTerminalRenderer(stdout, cfg.Quiet, noColor)
+		return output.NewTerminalRenderer(stdout, noColor)
 	}
 }
 
@@ -219,7 +238,15 @@ func runRDAPVerify(ctx context.Context, candidates []dns.Result, cfg config.Conf
 	bootstrap := fetchRDAPBootstrap(cfg.Refresh, stderr)
 	if bootstrap == nil {
 		fmt.Fprintf(stderr, "Warning: could not load RDAP bootstrap, skipping verification\n")
-		return nil, output.VerifyStats{}
+		stats := output.VerifyStats{Checked: len(candidates)}
+		for _, r := range candidates {
+			stats.Unverified = append(stats.Unverified, output.Unverified{
+				Domain:   r.Domain,
+				Previous: r.Status,
+				Reason:   "RDAP bootstrap unavailable",
+			})
+		}
+		return nil, stats
 	}
 
 	client := rdap.NewClient(bootstrap, time.Duration(cfg.Timeout)*time.Second)
@@ -232,12 +259,30 @@ func runRDAPVerify(ctx context.Context, candidates []dns.Result, cfg config.Conf
 		return verdict{before: r, rdap: client.Lookup(ctx, r.Domain)}
 	})
 
+	// An interrupted run drops the candidates it never got to. Put them back
+	// so they are reported as unverified.
+	if len(verdicts) < len(candidates) {
+		done := make(map[string]bool, len(verdicts))
+		for _, v := range verdicts {
+			done[v.before.Domain] = true
+		}
+		for _, r := range candidates {
+			if !done[r.Domain] {
+				verdicts = append(verdicts, verdict{before: r, rdap: rdap.Error})
+			}
+		}
+	}
+
 	stats := output.VerifyStats{Checked: len(candidates)}
 	var corrections []output.Correction
 	for _, v := range verdicts {
 		status, verified := registryStatus(v.rdap)
 		if !verified {
-			stats.Unverified++
+			stats.Unverified = append(stats.Unverified, output.Unverified{
+				Domain:   v.before.Domain,
+				Previous: v.before.Status,
+				Reason:   unverifiedReason(v.rdap),
+			})
 			continue
 		}
 		stats.Verified++
@@ -254,8 +299,7 @@ func runRDAPVerify(ctx context.Context, candidates []dns.Result, cfg config.Conf
 }
 
 // registryStatus translates an RDAP verdict into a domain status. verified
-// is false when RDAP gave no definitive answer: there is no RDAP server for
-// the TLD, or the lookup failed.
+// is false when RDAP gave no definitive answer; unverifiedReason says why.
 func registryStatus(verdict rdap.Status) (status dns.DomainStatus, verified bool) {
 	switch verdict {
 	case rdap.Registered:
@@ -264,5 +308,17 @@ func registryStatus(verdict rdap.Status) (status dns.DomainStatus, verified bool
 		return dns.StatusAvailable, true
 	default:
 		return 0, false
+	}
+}
+
+// unverifiedReason explains, for the user, an RDAP verdict that settled nothing.
+func unverifiedReason(verdict rdap.Status) string {
+	switch verdict {
+	case rdap.Unavailable:
+		return "no RDAP server for this TLD"
+	case rdap.Refused:
+		return "registry refused the query, probably a rate limit; try again later"
+	default:
+		return "RDAP lookup failed"
 	}
 }

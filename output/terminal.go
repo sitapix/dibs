@@ -27,7 +27,6 @@ const (
 // an in-place progress bar when writing to a real TTY.
 type TerminalRenderer struct {
 	w           io.Writer
-	quiet       bool
 	noColor     bool
 	isTTY       bool
 	mu          sync.Mutex
@@ -38,10 +37,9 @@ type TerminalRenderer struct {
 }
 
 // NewTerminalRenderer creates a TerminalRenderer. isTTY is auto-detected from w.
-func NewTerminalRenderer(w io.Writer, quiet, noColor bool) *TerminalRenderer {
+func NewTerminalRenderer(w io.Writer, noColor bool) *TerminalRenderer {
 	return &TerminalRenderer{
 		w:       w,
-		quiet:   quiet,
 		noColor: noColor,
 		isTTY:   IsWriterTTY(w),
 	}
@@ -78,15 +76,6 @@ func (r *TerminalRenderer) Render(result dns.Result) {
 	r.checked++
 	if result.Status == dns.StatusAvailable {
 		r.available++
-	}
-
-	// In quiet mode, skip taken domains.
-	if r.quiet && result.Status == dns.StatusTaken {
-		if r.isTTY {
-			// Redraw progress bar without printing a result line.
-			fmt.Fprint(r.w, clearLine+r.progressBar())
-		}
-		return
 	}
 
 	if r.isTTY {
@@ -131,8 +120,8 @@ func (r *TerminalRenderer) Finish(partial bool) {
 	if r.verifyStats != nil {
 		vs := r.verifyStats
 		fmt.Fprintf(r.w, "Verified %d of %d via RDAP", vs.Verified, vs.Checked)
-		if vs.Unverified > 0 {
-			fmt.Fprintf(r.w, " (%d domains without RDAP coverage)", vs.Unverified)
+		if len(vs.Unverified) > 0 {
+			fmt.Fprintf(r.w, " (%d unverified)", len(vs.Unverified))
 		}
 		fmt.Fprintln(r.w)
 	}
@@ -146,7 +135,8 @@ func (r *TerminalRenderer) BeginVerification(count int) {
 	r.printLine(fmt.Sprintf("Verifying %d domains via RDAP...", count))
 }
 
-// ApplyVerification prints RDAP corrections and stores stats for Finish.
+// ApplyVerification prints RDAP corrections, then the "available" domains
+// RDAP could not confirm, and stores stats for Finish.
 func (r *TerminalRenderer) ApplyVerification(corrections []Correction, stats VerifyStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -165,6 +155,12 @@ func (r *TerminalRenderer) ApplyVerification(corrections []Correction, stats Ver
 			// DNS said available, the registry says otherwise.
 			r.available--
 			r.printLine(r.formatLine(colorDim, "✗", c.Domain, "taken (registered, no DNS)"))
+		}
+	}
+	for _, u := range stats.Unverified {
+		// An errored domain already has an error line that claims nothing.
+		if u.Previous == dns.StatusAvailable {
+			r.printLine(r.formatLine(colorDim, "?", u.Domain, "unverified ("+u.Reason+")"))
 		}
 	}
 }

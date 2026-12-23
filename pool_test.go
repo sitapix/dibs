@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFanOut_ProcessesAllItems(t *testing.T) {
@@ -86,5 +88,16 @@ func TestFanOut_WorkersCappedByItems(t *testing.T) {
 	}
 	if len(results) != 2 {
 		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+}
+
+func TestFanOut_KeepsInputOrder(t *testing.T) {
+	items := []int{5, 4, 3, 2, 1, 0}
+	got, _ := fanOut(context.Background(), items, len(items), func(_ context.Context, n int) int {
+		time.Sleep(time.Duration(n) * 5 * time.Millisecond) // the first item finishes last
+		return n
+	})
+	if !slices.Equal(got, items) {
+		t.Errorf("got %v, want %v", got, items)
 	}
 }
